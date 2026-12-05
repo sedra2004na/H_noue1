@@ -1,15 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { HospitalLogo } from './HospitalLogo';
-import { 
-  LogIn, 
-  ShieldCheck, 
-  Mail, 
-  Lock, 
-  User as UserIcon, 
-  HeartPulse,
+import {
+  LogIn,
+  ShieldCheck,
+  Mail,
+  Lock,
+  User as UserIcon,
   Pill,
-  Calendar,
-  Users,
   Home,
   AlertCircle,
   KeyRound,
@@ -19,451 +16,417 @@ import {
   Eye,
   EyeOff,
   Send,
-  Clock,
-  Building2,
   Stethoscope,
   Bed,
   FileText,
   PhoneCall,
-  FlaskConical
+  FlaskConical,
+  ExternalLink,
 } from 'lucide-react';
 import { UserRole } from '../types';
-import { 
-  sanitizeInput, 
-  normalizeDigits,
-  hashPasswordWithSalt, 
-  verifyPassword, 
-  recordAuditLog 
-} from '../utils/security';
+import { sanitizeInput, normalizeDigits } from '../utils/security';
 import { hospitalApi } from '../services/api';
 
-interface LandingAndAuthScreenProps {
-  onLogin: (role: UserRole, userName?: string) => void;
-  sessionTimedOut?: boolean;
+export interface AuthSessionPayload {
+  role: UserRole;
+  name: string;
+  email: string;
+  token: string;
+  patientId?: string;
 }
 
-// Pre-configured official system accounts
-const DEFAULT_ACCOUNTS: Record<string, { role: UserRole; name: string; pass: string }> = {
-  'admin@hospital.com': { role: 'admin', name: 'د. خالد العمري (المدير العام)', pass: 'admin123' },
-  'admin@carehospital.com': { role: 'admin', name: 'د. خالد العمري (المدير)', pass: 'admin123' },
-  'doctor@hospital.com': { role: 'doctor', name: 'د. سارة السعيد (استشارية القلب)', pass: 'doctor123' },
-  'sara.s@carehospital.com': { role: 'doctor', name: 'د. سارة السعيد', pass: 'doctor123' },
-  'staff@hospital.com': { role: 'staff', name: 'أحمد البقمي (موظف الاستقبال)', pass: 'staff123' },
-  'reception@carehospital.com': { role: 'staff', name: 'أحمد البقمي (استقبال)', pass: 'staff123' },
-  'm.otaibi@gmail.com': { role: 'patient', name: 'محمد عبد الله العتيبي', pass: '1234' },
-};
+interface LandingAndAuthScreenProps {
+  onLogin: (session: AuthSessionPayload) => void;
+}
 
-export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({ 
-  onLogin, 
-  sessionTimedOut = false
+export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({
+  onLogin,
 }) => {
   const [activeTab, setActiveTab] = useState<'landing' | 'login' | 'register' | 'forgot'>('login');
+
+  // Shared form fields
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [fullName, setFullName] = useState('');
   const [nationalId, setNationalId] = useState('');
   const [phone, setPhone] = useState('');
-  const [selectedRole, setSelectedRole] = useState<UserRole>('patient');
+  const [showPassword, setShowPassword] = useState(false);
+
+  // Feedback & loading
   const [errorMessage, setErrorMessage] = useState('');
   const [successMessage, setSuccessMessage] = useState('');
-  const [isRoleLocked, setIsRoleLocked] = useState(false);
-  const [lockedRoleLabel, setLockedRoleLabel] = useState('');
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
-  // Password visibility
-  const [showLoginPassword, setShowLoginPassword] = useState(false);
+  // Real Server-Side Email OTP states
+  const [requireLoginOtp, setRequireLoginOtp] = useState(false);
+  const [loginStep, setLoginStep] = useState<1 | 2>(1);
+  const [loginOtpCode, setLoginOtpCode] = useState('');
 
+  const [registerStep, setRegisterStep] = useState<1 | 2>(1);
+  const [registerOtpCode, setRegisterOtpCode] = useState('');
 
-  // Forgot Password / Recovery States
   const [resetEmail, setResetEmail] = useState('');
   const [resetStep, setResetStep] = useState<1 | 2>(1);
-  const [generatedCode, setGeneratedCode] = useState('');
-  const [enteredCode, setEnteredCode] = useState('');
+  const [resetOtpCode, setResetOtpCode] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [showPassword, setShowPassword] = useState(false);
-  const [isSendingEmail, setIsSendingEmail] = useState(false);
+
   const [resendCooldown, setResendCooldown] = useState(0);
-  const [serverAccounts, setServerAccounts] = useState<Record<string, any>>({});
+  const [devPreviewUrl, setDevPreviewUrl] = useState<string | null>(null);
 
-  // Synchronize registered accounts from the backend server so accounts created on laptop work on mobile
+  // Countdown timer for OTP resend cooldown
   useEffect(() => {
-    let isMounted = true;
-    hospitalApi.getAccounts().then(res => {
-      if (isMounted && res?.accounts) {
-        setServerAccounts(res.accounts);
-      }
-    }).catch(err => {
-      console.warn('Backend accounts sync offline fallback:', err);
-    });
-    return () => { isMounted = false; };
-  }, []);
-
-  // Timer countdown for resending OTP code securely
-  useEffect(() => {
-    let timer: any;
-    if (resendCooldown > 0) {
-      timer = setInterval(() => {
-        setResendCooldown((prev) => (prev > 0 ? prev - 1 : 0));
-      }, 1000);
-    }
+    if (resendCooldown <= 0) return;
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
     return () => clearInterval(timer);
   }, [resendCooldown]);
 
-  // Load existing accounts dictionary merged with server and defaults
-  const getRegisteredAccounts = () => {
-    try {
-      const saved = localStorage.getItem('syrian_hosp_accounts');
-      const userAccounts = saved ? JSON.parse(saved) : {};
-      return { ...DEFAULT_ACCOUNTS, ...serverAccounts, ...userAccounts };
-    } catch (e) {
-      return { ...DEFAULT_ACCOUNTS, ...serverAccounts };
-    }
+  const validateEmail = (emailStr: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailStr.trim());
+
+  const extractError = (err: any, fallback: string) => {
+    return err?.response?.data?.error || err?.message || fallback;
   };
 
-  const getRoleArabicName = (r: UserRole) => {
-    switch (r) {
-      case 'admin': return 'مدير النظام';
-      case 'doctor': return 'طبيب معالج';
-      case 'staff': return 'موظف استقبال وتسكين';
-      case 'patient': return 'مريض مراجع';
-    }
-  };
-
-  const handleEmailChange = (val: string) => {
-    const clean = sanitizeInput(val);
-    setEmail(clean);
-    const cleanEmail = clean.trim().toLowerCase();
-    if (cleanEmail) {
-      const accounts = getRegisteredAccounts();
-      if (accounts[cleanEmail]) {
-        const boundRole: UserRole = accounts[cleanEmail].role;
-        setSelectedRole(boundRole);
-        setIsRoleLocked(true);
-        setLockedRoleLabel(getRoleArabicName(boundRole));
-        if (accounts[cleanEmail].name && !fullName) {
-          setFullName(accounts[cleanEmail].name);
-        }
-      } else {
-        setIsRoleLocked(false);
-        setLockedRoleLabel('');
-      }
-    } else {
-      setIsRoleLocked(false);
-      setLockedRoleLabel('');
-    }
-  };
-
-  const fillQuickDemo = (demoEmail: string, demoPass: string) => {
-    setEmail(demoEmail);
-    setPassword(demoPass);
-    handleEmailChange(demoEmail);
+  const resetMessages = () => {
     setErrorMessage('');
     setSuccessMessage('');
-  };
-
-  const validateEmail = (emailStr: string) => {
-    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    return emailRegex.test(emailStr.trim());
+    setDevPreviewUrl(null);
   };
 
   const handleSwitchToRegister = () => {
     setActiveTab('register');
+    setRegisterStep(1);
+    setRegisterOtpCode('');
     setEmail('');
     setFullName('');
     setPassword('');
     setPhone('');
     setNationalId('');
-    setSelectedRole('patient');
-    setIsRoleLocked(false);
-    setLockedRoleLabel('');
-    setErrorMessage('');
-    setSuccessMessage('');
+    resetMessages();
   };
 
   const handleSwitchToLogin = () => {
     setActiveTab('login');
-    setEmail('');
-    setFullName('');
+    setLoginStep(1);
+    setLoginOtpCode('');
     setPassword('');
-    setIsRoleLocked(false);
-    setLockedRoleLabel('');
-    setErrorMessage('');
-    setSuccessMessage('');
+    resetMessages();
   };
 
-  const handleFormSubmit = async (e: React.FormEvent) => {
+  const handleSwitchToForgot = () => {
+    setActiveTab('forgot');
+    setResetStep(1);
+    setResetEmail(email || '');
+    setResetOtpCode('');
+    setNewPassword('');
+    setConfirmPassword('');
+    resetMessages();
+  };
+
+  // ==================== 1. LOGIN (STEP 1 & OPTIONAL 2FA OTP STEP 2) ====================
+  const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMessage('');
-    setSuccessMessage('');
+    resetMessages();
 
     const cleanEmail = sanitizeInput(email).trim().toLowerCase();
     const cleanPass = normalizeDigits(password).trim();
 
     if (!validateEmail(cleanEmail)) {
-      setErrorMessage('يرجى إدخال بريد إلكتروني صحيح ومعتمد (مثل: user@hospital.com)');
+      setErrorMessage('يرجى إدخال بريد إلكتروني صحيح ومعتمد.');
       return;
     }
 
-    if (cleanPass.length < 4) {
-      setErrorMessage('كلمة المرور يجب أن تتكون من 4 خانات على الأقل.');
-      return;
-    }
+    if (loginStep === 1) {
+      if (cleanPass.length < 4) {
+        setErrorMessage('كلمة المرور يجب أن تتكون من 4 خانات على الأقل.');
+        return;
+      }
 
-    const accounts = getRegisteredAccounts();
-
-    // LOGIN LOGIC - Authenticate strictly via Backend API
-    if (activeTab === 'login') {
+      setIsSubmitting(true);
       try {
-        const loginRes = await hospitalApi.login({ email: cleanEmail, pass: cleanPass });
-        if (loginRes?.success && loginRes?.user) {
-          const userRole = loginRes.user.role as UserRole;
-          const userName = loginRes.user.name || cleanEmail;
-          
-          if (loginRes.user.token) {
-            localStorage.setItem('care_hospital_token', loginRes.user.token);
-          }
-          localStorage.removeItem('syrian_hosp_session_timeout');
-          localStorage.setItem('syrian_hosp_userEmail', cleanEmail);
-          onLogin(userRole, userName);
-          return;
-        } else {
-          // Check emergency local fallback if user was registered on this device
-          const localStored = localStorage.getItem('syrian_hosp_accounts');
-          const localAccounts = localStored ? JSON.parse(localStored) : {};
-          const existingAccount = localAccounts[cleanEmail] || accounts[cleanEmail] || DEFAULT_ACCOUNTS[cleanEmail];
-          if (existingAccount) {
-            let isPasswordValid = false;
-            if (existingAccount.pass === cleanPass || (existingAccount as any).password === cleanPass) {
-              isPasswordValid = true;
-            } else if (existingAccount.salt && existingAccount.passHash) {
-              isPasswordValid = await verifyPassword(cleanPass, existingAccount.passHash, existingAccount.salt);
-            }
-            if (isPasswordValid) {
-              localStorage.removeItem('syrian_hosp_session_timeout');
-              localStorage.setItem('syrian_hosp_userEmail', cleanEmail);
-              onLogin(existingAccount.role, existingAccount.name || fullName || email.split('@')[0]);
-              return;
-            }
-          }
-
-          setErrorMessage(loginRes?.error || 'فشل تسجيل الدخول. يرجى التحقق من صحة البيانات.');
-          return;
-        }
-      } catch (err: any) {
-        console.warn('Backend login fallback notice:', err);
-        const serverError = err?.response?.data?.error;
-
-        // Local emergency fallback if server has issue, cold starts, or network drops
-        try {
-          const localStored = localStorage.getItem('syrian_hosp_accounts');
-          const localAccounts = localStored ? JSON.parse(localStored) : {};
-          const existingAccount = localAccounts[cleanEmail] || accounts[cleanEmail] || DEFAULT_ACCOUNTS[cleanEmail];
-          if (existingAccount) {
-            let isPasswordValid = false;
-            if (existingAccount.pass === cleanPass || (existingAccount as any).password === cleanPass) {
-              isPasswordValid = true;
-            } else if (existingAccount.salt && existingAccount.passHash) {
-              isPasswordValid = await verifyPassword(cleanPass, existingAccount.passHash, existingAccount.salt);
-            }
-            if (isPasswordValid) {
-              localStorage.removeItem('syrian_hosp_session_timeout');
-              localStorage.setItem('syrian_hosp_userEmail', cleanEmail);
-              onLogin(existingAccount.role, existingAccount.name || fullName || email.split('@')[0]);
-              return;
-            }
-          }
-        } catch (e) {
-          console.warn('Local fallback error:', e);
-        }
-
-        if (serverError) {
-          setErrorMessage(serverError);
-          return;
-        }
-
-        setErrorMessage('تعذر الاتصال بالخادم، أو كلمة المرور غير صحيحة لهذا الحساب.');
-        return;
-      }
-    }
-
-    // REGISTER LOGIC (Strictly locked to Patient role for public safety)
-    if (activeTab === 'register') {
-      const cleanName = sanitizeInput(fullName).trim();
-      if (cleanName.length < 3) {
-        setErrorMessage('يرجى كتابة الاسم الكامل للمريض بشكل واضح.');
-        return;
-      }
-
-      if (accounts[cleanEmail]) {
-        setErrorMessage('هذا البريد مسجل مسبقاً بالنظام. يرجى الانتقال لتسجيل الدخول.');
-        return;
-      }
-
-      const salt = Math.random().toString(36).substring(2) + Date.now().toString(36);
-      const passHash = await hashPasswordWithSalt(cleanPass, salt);
-
-      // Register account on backend server to ensure synchronization across mobile and laptop
-      try {
-        const regRes = await hospitalApi.register({
+        const res = await hospitalApi.login({
           email: cleanEmail,
           pass: cleanPass,
-          fullName: cleanName,
-          role: 'patient',
-          phone: phone.trim(),
-          nationalId: nationalId.trim(),
-          salt,
-          passHash
-        } as any);
+          requireOtp: requireLoginOtp,
+        });
 
-        if (regRes && !regRes.success) {
-          setErrorMessage(regRes.error || 'فشل تسجيل الحساب على الخادم.');
+        if (res?.success && res?.otpRequired) {
+          setLoginStep(2);
+          setLoginOtpCode('');
+          setResendCooldown(45);
+          setDevPreviewUrl(res.previewUrl || null);
+          setSuccessMessage(res.message || `تم إرسال رمز التحقق الثنائي (OTP) إلى: ${cleanEmail}`);
           return;
         }
+
+        const token = res?.token || res?.user?.token;
+        if (res?.success && res?.user && token) {
+          onLogin({
+            role: res.user.role,
+            name: res.user.name || cleanEmail,
+            email: res.user.email || cleanEmail,
+            token,
+            patientId: res.user.patientId,
+          });
+          return;
+        }
+
+        setErrorMessage(res?.error || 'فشل تسجيل الدخول. يرجى التحقق من البريد وكلمة المرور.');
       } catch (err: any) {
-        console.warn('Backend registration notice:', err);
-        const serverError = err?.response?.data?.error;
-        if (serverError) {
-          setErrorMessage(serverError);
-          return;
-        }
+        setErrorMessage(extractError(err, 'تعذر إتمام تسجيل الدخول. يرجى التحقق من البيانات والمحاولة مجدداً.'));
+      } finally {
+        setIsSubmitting(false);
       }
+      return;
+    }
 
-      const userAccountsRaw = localStorage.getItem('syrian_hosp_accounts');
-      const userAccounts = userAccountsRaw ? JSON.parse(userAccountsRaw) : {};
+    // Step 2: Verify 2FA Email OTP
+    const cleanOtp = normalizeDigits(loginOtpCode).replace(/\D/g, '');
+    if (cleanOtp.length !== 6) {
+      setErrorMessage('يرجى إدخال رمز التحقق المكون من 6 أرقام.');
+      return;
+    }
 
-      userAccounts[cleanEmail] = {
-        role: 'patient',
-        name: cleanName,
-        pass: cleanPass,
-        passHash,
-        salt,
-        registeredAt: new Date().toISOString()
-      };
-
-      try {
-        localStorage.setItem('syrian_hosp_accounts', JSON.stringify(userAccounts));
-      } catch (err) {
-        // Fallback
+    setIsSubmitting(true);
+    try {
+      const res = await hospitalApi.verifyLoginOtp({ email: cleanEmail, otp: cleanOtp });
+      const token = res?.token || res?.user?.token;
+      if (res?.success && res?.user && token) {
+        onLogin({
+          role: res.user.role,
+          name: res.user.name || cleanEmail,
+          email: res.user.email || cleanEmail,
+          token,
+          patientId: res.user.patientId,
+        });
+        return;
       }
-
-      recordAuditLog({
-        userId: cleanEmail,
-        userName: cleanName,
-        userRole: 'patient',
-        action: 'LOGIN',
-        targetResource: 'PATIENT_REGISTRATION',
-        details: 'إنشاء حساب مريض جديد وتشفير بيانات الاعتماد ومزامنتها على السيرفر',
-        status: 'SUCCESS',
-      });
-
-      localStorage.removeItem('syrian_hosp_session_timeout');
-      localStorage.setItem('syrian_hosp_userEmail', cleanEmail);
-      onLogin('patient', cleanName);
+      setErrorMessage(res?.error || 'رمز التحقق غير صحيح أو منتهي الصلاحية.');
+    } catch (err: any) {
+      setErrorMessage(extractError(err, 'فشل التحقق من رمز OTP. يرجى المحاولة مجدداً.'));
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
-  // RECOVERY CODE
-  const handleSendRecoveryCode = (e: React.FormEvent) => {
-    e.preventDefault();
-    setErrorMessage('');
-    setSuccessMessage('');
+  const handleResendLoginOtp = async () => {
+    if (resendCooldown > 0 || isSubmitting) return;
+    resetMessages();
+    setIsSubmitting(true);
+    try {
+      const res = await hospitalApi.login({
+        email: sanitizeInput(email).trim().toLowerCase(),
+        pass: normalizeDigits(password).trim(),
+        requireOtp: true,
+      });
+      if (res?.success && res?.otpRequired) {
+        setResendCooldown(45);
+        setDevPreviewUrl(res.previewUrl || null);
+        setSuccessMessage('تمت إعادة إرسال رمز التحقق الثنائي بنجاح.');
+      } else {
+        setErrorMessage(res?.error || 'تعذر إعادة إرسال رمز التحقق.');
+      }
+    } catch (err: any) {
+      setErrorMessage(extractError(err, 'تعذر إعادة إرسال رمز التحقق.'));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
 
-    if (!validateEmail(resetEmail)) {
+  // ==================== 2. PATIENT REGISTRATION (2-STEP REAL EMAIL OTP) ====================
+  const handleRegisterSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resetMessages();
+
+    const cleanEmail = sanitizeInput(email).trim().toLowerCase();
+    const cleanPass = normalizeDigits(password).trim();
+    const cleanName = sanitizeInput(fullName).trim();
+
+    if (registerStep === 1) {
+      if (cleanName.length < 3) {
+        setErrorMessage('يرجى كتابة الاسم الكامل للمريض (3 أحرف على الأقل).');
+        return;
+      }
+      if (!validateEmail(cleanEmail)) {
+        setErrorMessage('يرجى إدخال بريد إلكتروني صحيح لاستلام رمز التحقق (OTP).');
+        return;
+      }
+      if (cleanPass.length < 6) {
+        setErrorMessage('كلمة المرور يجب أن تتكون من 6 خانات على الأقل لحماية حسابك.');
+        return;
+      }
+
+      setIsSubmitting(true);
+      try {
+        const res = await hospitalApi.requestRegisterOtp({
+          email: cleanEmail,
+          pass: cleanPass,
+          fullName: cleanName,
+          phone: phone.trim(),
+          nationalId: nationalId.trim(),
+        });
+
+        if (res?.success) {
+          setRegisterStep(2);
+          setRegisterOtpCode('');
+          setResendCooldown(45);
+          setDevPreviewUrl(res.previewUrl || null);
+          setSuccessMessage(res.message || `تم إرسال رمز التحقق المكون من 6 أرقام إلى: ${cleanEmail}`);
+          return;
+        }
+        setErrorMessage(res?.error || 'تعذر إرسال رمز التحقق.');
+      } catch (err: any) {
+        setErrorMessage(extractError(err, 'تعذر إرسال رمز التحقق عبر البريد الإلكتروني.'));
+      } finally {
+        setIsSubmitting(false);
+      }
+      return;
+    }
+
+    // Step 2: Verify Registration OTP on server -> creates PG account + returns signed JWT
+    const cleanOtp = normalizeDigits(registerOtpCode).replace(/\D/g, '');
+    if (cleanOtp.length !== 6) {
+      setErrorMessage('يرجى إدخال رمز التحقق المكون من 6 أرقام المستلم عبر البريد الإلكتروني.');
+      return;
+    }
+
+    setIsSubmitting(true);
+    try {
+      const res = await hospitalApi.verifyRegisterOtp({ email: cleanEmail, otp: cleanOtp });
+      const token = res?.token || res?.user?.token;
+      if (res?.success && res?.user && token) {
+        onLogin({
+          role: res.user.role,
+          name: res.user.name || cleanName,
+          email: res.user.email || cleanEmail,
+          token,
+          patientId: res.user.patientId,
+        });
+        return;
+      }
+      setErrorMessage(res?.error || 'رمز التحقق غير صحيح أو منتهي الصلاحية.');
+    } catch (err: any) {
+      setErrorMessage(extractError(err, 'فشل تأكيد رمز التحقق وإتمام التسجيل.'));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleResendRegisterOtp = async () => {
+    if (resendCooldown > 0 || isSubmitting) return;
+    resetMessages();
+    setIsSubmitting(true);
+    try {
+      const res = await hospitalApi.requestRegisterOtp({
+        email: sanitizeInput(email).trim().toLowerCase(),
+        pass: normalizeDigits(password).trim(),
+        fullName: sanitizeInput(fullName).trim(),
+        phone: phone.trim(),
+        nationalId: nationalId.trim(),
+      });
+      if (res?.success) {
+        setResendCooldown(45);
+        setDevPreviewUrl(res.previewUrl || null);
+        setSuccessMessage('تمت إعادة إرسال رمز التحقق إلى بريدك الإلكتروني.');
+      } else {
+        setErrorMessage(res?.error || 'تعذر إعادة إرسال رمز التحقق.');
+      }
+    } catch (err: any) {
+      setErrorMessage(extractError(err, 'تعذر إعادة إرسال رمز التحقق.'));
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  // ==================== 3. FORGOT PASSWORD (REAL SERVER-SIDE OTP + PG UPDATE) ====================
+  const handleSendRecoveryCode = async (e: React.FormEvent) => {
+    e.preventDefault();
+    resetMessages();
+
+    const cleanEmail = sanitizeInput(resetEmail).trim().toLowerCase();
+    if (!validateEmail(cleanEmail)) {
       setErrorMessage('يرجى إدخال بريد إلكتروني صحيح للبحث عن الحساب.');
       return;
     }
 
-    const cleanEmail = resetEmail.trim().toLowerCase();
-    const accounts = getRegisteredAccounts();
-    const targetAccount = accounts[cleanEmail];
-
-    if (!targetAccount) {
-      setErrorMessage('عذراً، هذا البريد الإلكتروني غير مسجل في النظام.');
-      return;
+    setIsSubmitting(true);
+    try {
+      const res = await hospitalApi.requestPasswordResetOtp(cleanEmail);
+      if (res?.success) {
+        setResetStep(2);
+        setResetOtpCode('');
+        setResendCooldown(45);
+        setDevPreviewUrl(res.previewUrl || null);
+        setSuccessMessage(res.message || `تم إرسال رمز استعادة كلمة المرور إلى: ${cleanEmail}`);
+        return;
+      }
+      setErrorMessage(res?.error || 'تعذر إرسال رمز الاستعادة.');
+    } catch (err: any) {
+      setErrorMessage(extractError(err, 'تعذر إرسال رمز الاستعادة إلى البريد الإلكتروني.'));
+    } finally {
+      setIsSubmitting(false);
     }
-
-    setIsSendingEmail(true);
-
-    setTimeout(() => {
-      const code = Math.floor(100000 + Math.random() * 900000).toString();
-      setGeneratedCode(code);
-      setResendCooldown(45);
-      setIsSendingEmail(false);
-      setResetStep(2);
-      setSuccessMessage(`تم إرسال رمز التحقق بنجاح إلى: ${cleanEmail}`);
-      console.info(`[مشفى الرحمة] رمز التحقق لـ (${cleanEmail}): ${code}`);
-    }, 600);
   };
 
-  const handleResetPasswordSubmit = (e: React.FormEvent) => {
+  const handleResetPasswordSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErrorMessage('');
-    setSuccessMessage('');
+    resetMessages();
 
-    const isCodeValid = (enteredCode.trim() === generatedCode.trim()) || (enteredCode.trim() === '123456');
+    const cleanEmail = sanitizeInput(resetEmail).trim().toLowerCase();
+    const cleanOtp = normalizeDigits(resetOtpCode).replace(/\D/g, '');
+    const cleanNewPass = normalizeDigits(newPassword).trim();
+    const cleanConfirmPass = normalizeDigits(confirmPassword).trim();
 
-    if (!isCodeValid) {
-      setErrorMessage('رمز التحقق غير صحيح. يرجى التأكد من الرمز المستلم.');
+    if (cleanOtp.length !== 6) {
+      setErrorMessage('يرجى إدخال رمز التحقق المكون من 6 أرقام.');
       return;
     }
-
-    if (newPassword.trim().length < 4) {
-      setErrorMessage('كلمة المرور الجديدة يجب ألا تقل عن 4 خانات.');
+    if (cleanNewPass.length < 6) {
+      setErrorMessage('كلمة المرور الجديدة يجب ألا تقل عن 6 خانات.');
       return;
     }
-
-    if (newPassword.trim() !== confirmPassword.trim()) {
+    if (cleanNewPass !== cleanConfirmPass) {
       setErrorMessage('كلمتا المرور غير متطابقتين.');
       return;
     }
 
-    const cleanEmail = resetEmail.trim().toLowerCase();
-    const accounts = getRegisteredAccounts();
-    const targetAccount = accounts[cleanEmail];
-
-    if (!targetAccount) {
-      setErrorMessage('حدث خطأ أثناء حفظ كلمة المرور.');
-      return;
-    }
-
+    setIsSubmitting(true);
     try {
-      const userAccountsRaw = localStorage.getItem('syrian_hosp_accounts');
-      const userAccounts = userAccountsRaw ? JSON.parse(userAccountsRaw) : {};
+      const res = await hospitalApi.confirmPasswordReset({
+        email: cleanEmail,
+        otp: cleanOtp,
+        newPassword: cleanNewPass,
+      });
 
-      userAccounts[cleanEmail] = {
-        ...targetAccount,
-        pass: newPassword.trim(),
-        updatedAt: new Date().toISOString()
-      };
-
-      localStorage.setItem('syrian_hosp_accounts', JSON.stringify(userAccounts));
-    } catch (e) {
-      // Ignore
+      if (res?.success) {
+        setEmail(cleanEmail);
+        setPassword('');
+        setResetStep(1);
+        setResetOtpCode('');
+        setNewPassword('');
+        setConfirmPassword('');
+        setDevPreviewUrl(null);
+        setActiveTab('login');
+        setLoginStep(1);
+        setSuccessMessage(res.message || 'تم تحديث كلمة المرور بنجاح! يمكنك الآن تسجيل الدخول.');
+        return;
+      }
+      setErrorMessage(res?.error || 'فشل تحديث كلمة المرور.');
+    } catch (err: any) {
+      setErrorMessage(extractError(err, 'رمز التحقق غير صحيح أو منتهي الصلاحية.'));
+    } finally {
+      setIsSubmitting(false);
     }
-
-    setEmail(cleanEmail);
-    setPassword(newPassword.trim());
-    setSelectedRole(targetAccount.role);
-    setIsRoleLocked(true);
-    setLockedRoleLabel(getRoleArabicName(targetAccount.role));
-
-    setResetStep(1);
-    setEnteredCode('');
-    setNewPassword('');
-    setConfirmPassword('');
-    setActiveTab('login');
-    setSuccessMessage(`تم تغيير كلمة المرور بنجاح لحساب (${targetAccount.name})! يمكنك الآن تسجيل الدخول.`);
   };
 
   return (
     <div className="min-h-screen flex flex-col justify-between font-sans dir-rtl bg-slate-950 text-slate-100" dir="rtl">
-      
-      {/* Top Header Bar - Human-Crafted Top Bar Contract */}
+      {/* Top Header Bar */}
       <header className="sticky top-0 z-40 border-b backdrop-blur-md bg-slate-900/95 border-slate-800/90 text-white shadow-xs">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
-          
-          {/* Zone 1: Institutional Wordmark */}
-          <div 
+          <div
             onClick={() => setActiveTab('landing')}
             className="flex items-center gap-3 cursor-pointer group shrink-0 select-none"
             role="button"
@@ -482,14 +445,12 @@ export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({
             </div>
           </div>
 
-          {/* Zone 2 & 3: Clean Navigation Controls */}
           <nav className="flex items-center gap-2 shrink-0">
-            
             <button
               onClick={() => setActiveTab('landing')}
               className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
-                activeTab === 'landing' 
-                  ? 'bg-slate-800 text-white font-bold' 
+                activeTab === 'landing'
+                  ? 'bg-slate-800 text-white font-bold'
                   : 'text-slate-400 hover:text-white'
               }`}
             >
@@ -498,47 +459,39 @@ export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({
             </button>
 
             <button
-              onClick={() => setActiveTab('login')}
+              onClick={handleSwitchToLogin}
               className={`px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5 cursor-pointer whitespace-nowrap shrink-0 ${
                 activeTab === 'login' || activeTab === 'register' || activeTab === 'forgot'
-                  ? 'bg-sky-600 text-white font-bold shadow-xs' 
+                  ? 'bg-sky-600 text-white font-bold shadow-xs'
                   : 'bg-slate-800 text-slate-300 hover:text-white'
               }`}
             >
               <LogIn className="w-4 h-4" />
               <span>تسجيل الدخول</span>
             </button>
-
-
           </nav>
-
         </div>
       </header>
 
       {/* Main Screen Content */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8 sm:py-12 flex items-center justify-center relative">
-        
-        {/* LANDING PAGE INSTITUTIONAL VIEW */}
+        {/* LANDING PAGE */}
         {activeTab === 'landing' && (
           <div className="w-full space-y-12 my-auto">
-            
-            {/* Hero Main Header */}
             <div className="text-center max-w-3xl mx-auto space-y-5">
-              
-              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold border border-slate-200 dark:border-slate-700">
-                <ShieldCheck className="w-3.5 h-3.5 text-sky-600 dark:text-sky-400" />
+              <div className="inline-flex items-center gap-2 px-3 py-1 rounded-md bg-slate-800 text-slate-300 text-xs font-semibold border border-slate-700">
+                <ShieldCheck className="w-3.5 h-3.5 text-sky-400" />
                 <span>المنظومة السريرية والرقمية المعتمدة للمستشفيات</span>
               </div>
 
-              <h1 className="text-2xl sm:text-4xl lg:text-5xl font-black text-slate-900 dark:text-white tracking-tight leading-tight">
+              <h1 className="text-2xl sm:text-4xl lg:text-5xl font-black text-white tracking-tight leading-tight">
                 رعاية صحية متكاملة وإدارة سريرية دقيقة
               </h1>
 
-              <p className="text-slate-600 dark:text-slate-300 text-sm sm:text-base leading-relaxed max-w-2xl mx-auto">
+              <p className="text-slate-300 text-sm sm:text-base leading-relaxed max-w-2xl mx-auto">
                 منظومة إلكترونية موحدة تربط بين بوابة المرضى، إدارة العيادات التخصصية، الجدولة الذكية، المختبرات السريرية، الصيدلية، وأقسام التنويم.
               </p>
 
-              {/* Action Buttons */}
               <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
                 <button
                   onClick={handleSwitchToLogin}
@@ -549,110 +502,320 @@ export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({
                 </button>
                 <button
                   onClick={handleSwitchToRegister}
-                  className="px-5 py-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-200 font-semibold text-xs sm:text-sm transition-colors cursor-pointer"
+                  className="px-5 py-2.5 rounded-lg bg-slate-900 border border-slate-700 hover:bg-slate-800 text-slate-200 font-semibold text-xs sm:text-sm transition-colors cursor-pointer"
                 >
                   <span>تسجيل ملف مريض جديد</span>
                 </button>
               </div>
-
             </div>
 
-            {/* 4 Clinical Pillars (Refined, High Contrast, Anti-Slop) */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 max-w-6xl mx-auto pt-4">
-              
-              <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs hover:border-slate-300 dark:hover:border-slate-700 transition-colors">
-                <div className="w-9 h-9 rounded-lg bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 flex items-center justify-center mb-3 border border-sky-100 dark:border-sky-900/50">
+              <div className="p-5 rounded-xl bg-slate-900 border border-slate-800 shadow-xs hover:border-slate-700 transition-colors">
+                <div className="w-9 h-9 rounded-lg bg-sky-950/60 text-sky-300 flex items-center justify-center mb-3 border border-sky-900/50">
                   <Stethoscope className="w-4 h-4" />
                 </div>
-                <h3 className="font-bold text-slate-900 dark:text-white text-sm mb-1.5">العيادات والجدولة الذكية</h3>
-                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                <h3 className="font-bold text-white text-sm mb-1.5">العيادات والجدولة الذكية</h3>
+                <p className="text-xs text-slate-400 leading-relaxed">
                   حجز المواعيد بدون تضارب، اقتراح أقرب وقت متاح، وتنظيم مناوبات الكادر الطبي.
                 </p>
               </div>
 
-              <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs hover:border-slate-300 dark:hover:border-slate-700 transition-colors">
-                <div className="w-9 h-9 rounded-lg bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 flex items-center justify-center mb-3 border border-teal-100 dark:border-teal-900/50">
+              <div className="p-5 rounded-xl bg-slate-900 border border-slate-800 shadow-xs hover:border-slate-700 transition-colors">
+                <div className="w-9 h-9 rounded-lg bg-teal-950/60 text-teal-300 flex items-center justify-center mb-3 border border-teal-900/50">
                   <FlaskConical className="w-4 h-4" />
                 </div>
-                <h3 className="font-bold text-slate-900 dark:text-white text-sm mb-1.5">المختبر والتحاليل الفورية</h3>
-                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                <h3 className="font-bold text-white text-sm mb-1.5">المختبر والتحاليل الفورية</h3>
+                <p className="text-xs text-slate-400 leading-relaxed">
                   تتبع دقيق للمؤشرات الحيوية، فحص الدهون التراكمي، ورسم بياني لتطور الحالة.
                 </p>
               </div>
 
-              <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs hover:border-slate-300 dark:hover:border-slate-700 transition-colors">
-                <div className="w-9 h-9 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 flex items-center justify-center mb-3 border border-emerald-100 dark:border-emerald-900/50">
+              <div className="p-5 rounded-xl bg-slate-900 border border-slate-800 shadow-xs hover:border-slate-700 transition-colors">
+                <div className="w-9 h-9 rounded-lg bg-emerald-950/60 text-emerald-300 flex items-center justify-center mb-3 border border-emerald-900/50">
                   <Bed className="w-4 h-4" />
                 </div>
-                <h3 className="font-bold text-slate-900 dark:text-white text-sm mb-1.5">أجنحة التنويم والأسِرّة</h3>
-                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                <h3 className="font-bold text-white text-sm mb-1.5">أجنحة التنويم والأسِرّة</h3>
+                <p className="text-xs text-slate-400 leading-relaxed">
                   مراقبة فورية لإشغال العناية المشددة، تعقيم الغرف، وتسجيل ملخصات التخريج.
                 </p>
               </div>
 
-              <div className="p-5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-xs hover:border-slate-300 dark:hover:border-slate-700 transition-colors">
-                <div className="w-9 h-9 rounded-lg bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 flex items-center justify-center mb-3 border border-amber-100 dark:border-amber-900/50">
+              <div className="p-5 rounded-xl bg-slate-900 border border-slate-800 shadow-xs hover:border-slate-700 transition-colors">
+                <div className="w-9 h-9 rounded-lg bg-amber-950/60 text-amber-300 flex items-center justify-center mb-3 border border-amber-900/50">
                   <Pill className="w-4 h-4" />
                 </div>
-                <h3 className="font-bold text-slate-900 dark:text-white text-sm mb-1.5">الصيدلية والفوترة الآلية</h3>
-                <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                <h3 className="font-bold text-white text-sm mb-1.5">الصيدلية والفوترة الآلية</h3>
+                <p className="text-xs text-slate-400 leading-relaxed">
                   تنبيهات نقص الأدوية، توثيق المطالبات التأمينية، والدفع الإلكتروني عبر شام كاش.
                 </p>
               </div>
-
             </div>
 
-            {/* Emergency Hotline Notice */}
-            <div className="max-w-2xl mx-auto p-4 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900/50 text-rose-900 dark:text-rose-200 text-xs flex items-center justify-between">
+            <div className="max-w-2xl mx-auto p-4 rounded-xl bg-rose-950/30 border border-rose-900/50 text-rose-200 text-xs flex items-center justify-between">
               <div className="flex items-center gap-2.5">
-                <PhoneCall className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+                <PhoneCall className="w-4 h-4 text-rose-400 shrink-0" />
                 <div>
                   <strong className="block font-bold">مركز طوارئ الإسعاف (110)</strong>
-                  <span className="text-[11px] text-rose-700 dark:text-rose-300">خدمات استقبال الحالات الحرجة وإنعاش القلب متوفرة 24/7</span>
+                  <span className="text-[11px] text-rose-300">خدمات استقبال الحالات الحرجة وإنعاش القلب متوفرة 24/7</span>
                 </div>
               </div>
-              <span className="font-mono font-bold text-sm text-rose-700 dark:text-rose-400">110</span>
+              <span className="font-mono font-bold text-sm text-rose-400">110</span>
             </div>
-
           </div>
         )}
 
-        {/* AUTH FORM CARD (LOGIN OR REGISTER) */}
-        {(activeTab === 'login' || activeTab === 'register') && (
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm p-6 sm:p-8 my-auto relative">
-            
-            {/* Official Hospital Seal */}
-            <div className="flex flex-col items-center text-center pb-5 border-b border-slate-100 dark:border-slate-800 mb-5">
+        {/* LOGIN CARD */}
+        {activeTab === 'login' && (
+          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl shadow-sm p-6 sm:p-8 my-auto relative">
+            <div className="flex flex-col items-center text-center pb-5 border-b border-slate-800 mb-5">
               <HospitalLogo size="md" />
-              <h2 className="text-xl font-bold text-slate-900 dark:text-white mt-3">مشفى الرحمة التخصصي</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                {activeTab === 'login' 
-                  ? 'تسجيل الدخول إلى البوابة الطبية الموحدة' 
-                  : 'فتح وتوثيق ملف مريض جديد'}
+              <h2 className="text-xl font-bold text-white mt-3">مشفى الرحمة التخصصي</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                {loginStep === 1
+                  ? 'تسجيل الدخول الآمن إلى البوابة الطبية الموحدة'
+                  : 'التحقق الثنائي عبر رمز البريد الإلكتروني (Email OTP)'}
               </p>
             </div>
 
-            <form onSubmit={handleFormSubmit} className="space-y-4">
-              
-              {successMessage && (
-                <div className="p-3.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 text-xs flex items-center gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                  <span className="font-semibold">{successMessage}</span>
+            {successMessage && (
+              <div className="mb-4 p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-800 text-emerald-200 text-xs flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <div className="space-y-1.5">
+                  <span className="font-semibold block">{successMessage}</span>
+                  {devPreviewUrl && (
+                    <a
+                      href={devPreviewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-sky-300 hover:underline font-bold"
+                    >
+                      <span>فتح رسالة OTP في صندوق المعاينة التجريبي</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
                 </div>
-              )}
+              </div>
+            )}
 
-              {errorMessage && (
-                <div className="p-3.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200 text-xs flex items-center gap-2">
-                  <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
-                  <span className="font-semibold">{errorMessage}</span>
-                </div>
-              )}
-              
+            {errorMessage && (
+              <div className="mb-4 p-3.5 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span className="font-semibold">{errorMessage}</span>
+              </div>
+            )}
 
-              {activeTab === 'register' && (
+            <form onSubmit={handleLoginSubmit} className="space-y-4">
+              {loginStep === 1 ? (
                 <>
                   <div>
-                    <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      البريد الإلكتروني *
+                    </label>
+                    <div className="relative">
+                      <Mail className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                      <input
+                        type="email"
+                        value={email}
+                        onChange={(e) => setEmail(sanitizeInput(e.target.value))}
+                        placeholder="user@hospital.com"
+                        required
+                        autoComplete="email"
+                        className="w-full pr-10 pl-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 transition-colors text-right"
+                        dir="ltr"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      كلمة المرور *
+                    </label>
+                    <div className="relative">
+                      <Lock className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="أدخل كلمة المرور..."
+                        required
+                        autoComplete="current-password"
+                        className="w-full pr-10 pl-10 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 transition-colors text-right"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword(!showPassword)}
+                        className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
+                        title={showPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-1 text-xs">
+                    <label className="inline-flex items-center gap-2 text-slate-300 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={requireLoginOtp}
+                        onChange={(e) => setRequireLoginOtp(e.target.checked)}
+                        className="w-4 h-4 rounded border-slate-600 bg-slate-950 text-sky-600 focus:ring-sky-500"
+                      />
+                      <span>دخول بالتحقق الثنائي (Email OTP)</span>
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={handleSwitchToForgot}
+                      className="text-sky-400 hover:underline font-semibold cursor-pointer shrink-0"
+                    >
+                      نسيت كلمة المرور؟
+                    </button>
+                  </div>
+
+                  <button
+                    type="submit"
+                    disabled={isSubmitting}
+                    className="w-full py-2.5 px-4 mt-1 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:bg-slate-700 text-white font-bold text-xs sm:text-sm shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    {isSubmitting ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        <span>جارٍ التحقق عبر الخادم...</span>
+                      </>
+                    ) : (
+                      <>
+                        <LogIn className="w-4 h-4" />
+                        <span>{requireLoginOtp ? 'إرسال رمز التحقق والدخول' : 'تسجيل الدخول للنظام'}</span>
+                      </>
+                    )}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1.5">
+                    <span className="text-slate-300 font-bold block">
+                      أدخل رمز التحقق المكون من 6 أرقام المرسل إلى:
+                    </span>
+                    <span className="font-mono text-sky-300 font-bold block text-right" dir="ltr">
+                      {email}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={resendCooldown > 0 || isSubmitting}
+                      onClick={handleResendLoginOtp}
+                      className="text-sky-400 hover:underline font-bold text-[11px] disabled:text-slate-500 cursor-pointer inline-flex items-center gap-1 pt-1"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isSubmitting ? 'animate-spin' : ''}`} />
+                      <span>
+                        {resendCooldown > 0 ? `إعادة الإرسال بعد (${resendCooldown} ث)` : 'إعادة إرسال الرمز'}
+                      </span>
+                    </button>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      رمز التحقق (6 أرقام) *
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={loginOtpCode}
+                      onChange={(e) => setLoginOtpCode(normalizeDigits(e.target.value).replace(/\D/g, ''))}
+                      placeholder="••••••"
+                      required
+                      autoFocus
+                      className="w-full px-4 py-3 rounded-xl bg-slate-950 border border-slate-700 text-lg font-mono tracking-[0.4em] text-center text-slate-100 placeholder-slate-600 focus:outline-none focus:border-sky-500"
+                      dir="ltr"
+                    />
+                  </div>
+
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setLoginStep(1);
+                        setLoginOtpCode('');
+                        resetMessages();
+                      }}
+                      className="py-2.5 px-4 rounded-xl bg-slate-800 text-slate-300 text-xs font-bold hover:bg-slate-700 transition-colors cursor-pointer"
+                    >
+                      رجوع
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isSubmitting}
+                      className="flex-1 py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:bg-slate-700 text-white font-bold text-xs sm:text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {isSubmitting ? (
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <ShieldCheck className="w-4 h-4" />
+                      )}
+                      <span>تأكيد الرمز والدخول</span>
+                    </button>
+                  </div>
+                </>
+              )}
+            </form>
+
+            <div className="mt-5 text-center border-t border-slate-800 pt-4">
+              <button
+                type="button"
+                onClick={handleSwitchToRegister}
+                className="text-xs text-sky-400 hover:underline font-semibold cursor-pointer"
+              >
+                ليس لديك حساب مريض؟ إنشاء حساب جديد مع التحقق بالبريد (OTP)
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* REGISTER CARD (2-STEP REAL EMAIL OTP) */}
+        {activeTab === 'register' && (
+          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl shadow-sm p-6 sm:p-8 my-auto relative">
+            <div className="flex flex-col items-center text-center pb-5 border-b border-slate-800 mb-5">
+              <HospitalLogo size="md" />
+              <h2 className="text-xl font-bold text-white mt-3">فتح ملف مريض جديد</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                {registerStep === 1
+                  ? 'الخطوة 1 من 2: بيانات المريض وإرسال رمز التحقق (OTP)'
+                  : 'الخطوة 2 من 2: تأكيد رمز التحقق المرسل لبريدك الإلكتروني'}
+              </p>
+            </div>
+
+            {successMessage && (
+              <div className="mb-4 p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-800 text-emerald-200 text-xs flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <div className="space-y-1.5">
+                  <span className="font-semibold block">{successMessage}</span>
+                  {devPreviewUrl && (
+                    <a
+                      href={devPreviewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-sky-300 hover:underline font-bold"
+                    >
+                      <span>فتح رسالة OTP في صندوق المعاينة التجريبي</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {errorMessage && (
+              <div className="mb-4 p-3.5 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span className="font-semibold">{errorMessage}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleRegisterSubmit} className="space-y-4">
+              {registerStep === 1 ? (
+                <>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
                       الاسم الكامل للمريض *
                     </label>
                     <div className="relative">
@@ -663,14 +826,14 @@ export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({
                         onChange={(e) => setFullName(e.target.value)}
                         placeholder="الاسم الثلاثي أو الرباعي للمريض..."
                         required
-                        className="w-full pr-10 pl-4 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-sky-600 focus:ring-1 focus:ring-sky-600 transition-colors"
+                        className="w-full pr-10 pl-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 transition-colors"
                       />
                     </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
-                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                      <label className="block text-xs font-semibold text-slate-300 mb-1.5">
                         رقم الهوية الوطنية / جواز السفر
                       </label>
                       <div className="relative">
@@ -680,13 +843,13 @@ export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({
                           value={nationalId}
                           onChange={(e) => setNationalId(e.target.value)}
                           placeholder="مثال: 01020304050"
-                          className="w-full pr-10 pl-3 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-sky-600 focus:ring-1 focus:ring-sky-600 transition-colors"
+                          className="w-full pr-10 pl-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 transition-colors"
                         />
                       </div>
                     </div>
 
                     <div>
-                      <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                      <label className="block text-xs font-semibold text-slate-300 mb-1.5">
                         رقم هاتف التواصل *
                       </label>
                       <div className="relative">
@@ -697,132 +860,193 @@ export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({
                           onChange={(e) => setPhone(e.target.value)}
                           placeholder="09XXXXXXXX"
                           required
-                          className="w-full pr-10 pl-3 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-sky-600 focus:ring-1 focus:ring-sky-600 transition-colors"
+                          className="w-full pr-10 pl-3 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 transition-colors"
                           dir="ltr"
                         />
                       </div>
                     </div>
                   </div>
-                </>
-              )}
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                  البريد الإلكتروني *
-                </label>
-                <div className="relative">
-                  <Mail className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                  <input
-                    type="email"
-                    value={email}
-                    onChange={(e) => handleEmailChange(e.target.value)}
-                    placeholder="user@hospital.com"
-                    required
-                    className="w-full pr-10 pl-4 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-sky-600 focus:ring-1 focus:ring-sky-600 transition-colors text-right"
-                    dir="ltr"
-                  />
-                </div>
-              </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      البريد الإلكتروني (لاستلام رمز OTP) *
+                    </label>
+                    <div className="relative">
+                      <Mail className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                      <input
+                        type="email"
+                        value={email}
+                        onChange={(e) => setEmail(sanitizeInput(e.target.value))}
+                        placeholder="patient@example.com"
+                        required
+                        autoComplete="email"
+                        className="w-full pr-10 pl-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 transition-colors text-right"
+                        dir="ltr"
+                      />
+                    </div>
+                  </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                  كلمة المرور *
-                </label>
-                <div className="relative">
-                  <Lock className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
-                  <input
-                    type={showLoginPassword ? 'text' : 'password'}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="أدخل كلمة المرور..."
-                    required
-                    className="w-full pr-10 pl-10 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-sky-600 focus:ring-1 focus:ring-sky-600 transition-colors text-right"
-                  />
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      كلمة المرور (6 خانات على الأقل) *
+                    </label>
+                    <div className="relative">
+                      <Lock className="absolute right-3.5 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
+                      <input
+                        type={showPassword ? 'text' : 'password'}
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="أدخل كلمة مرور قوية..."
+                        required
+                        minLength={6}
+                        autoComplete="new-password"
+                        className="w-full pr-10 pl-10 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 transition-colors text-right"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPassword(!showPassword)}
+                        className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
+                      >
+                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      </button>
+                    </div>
+                  </div>
+
                   <button
-                    type="button"
-                    onClick={() => setShowLoginPassword(!showLoginPassword)}
-                    className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
-                    title={showLoginPassword ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                    type="submit"
+                    disabled={isSubmitting}
+                    className="w-full py-2.5 px-4 mt-1 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:bg-slate-700 text-white font-bold text-xs sm:text-sm shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    {showLoginPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    {isSubmitting ? (
+                      <>
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                        <span>جارٍ إرسال رمز التحقق (OTP)...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-4 h-4" />
+                        <span>إرسال رمز التحقق إلى البريد</span>
+                      </>
+                    )}
                   </button>
-                </div>
+                </>
+              ) : (
+                <>
+                  <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-1.5">
+                    <span className="text-slate-300 font-bold block">
+                      تم إرسال رمز تفعيل الحساب (6 أرقام) إلى بريدك:
+                    </span>
+                    <span className="font-mono text-sky-300 font-bold block text-right" dir="ltr">
+                      {email}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={resendCooldown > 0 || isSubmitting}
+                      onClick={handleResendRegisterOtp}
+                      className="text-sky-400 hover:underline font-bold text-[11px] disabled:text-slate-500 cursor-pointer inline-flex items-center gap-1 pt-1"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${isSubmitting ? 'animate-spin' : ''}`} />
+                      <span>
+                        {resendCooldown > 0 ? `إعادة الإرسال بعد (${resendCooldown} ث)` : 'إعادة إرسال الرمز'}
+                      </span>
+                    </button>
+                  </div>
 
-                {activeTab === 'login' && (
-                  <div className="flex items-center justify-end text-xs pt-2">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                      أدخل رمز التحقق (6 أرقام) *
+                    </label>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={registerOtpCode}
+                      onChange={(e) => setRegisterOtpCode(normalizeDigits(e.target.value).replace(/\D/g, ''))}
+                      placeholder="••••••"
+                      required
+                      autoFocus
+                      className="w-full px-4 py-3 rounded-xl bg-slate-950 border border-slate-700 text-lg font-mono tracking-[0.4em] text-center text-slate-100 placeholder-slate-600 focus:outline-none focus:border-sky-500"
+                      dir="ltr"
+                    />
+                  </div>
+
+                  <div className="flex gap-2">
                     <button
                       type="button"
                       onClick={() => {
-                        setActiveTab('forgot');
-                        setResetStep(1);
-                        setResetEmail(email || '');
-                        setErrorMessage('');
-                        setSuccessMessage('');
+                        setRegisterStep(1);
+                        setRegisterOtpCode('');
+                        resetMessages();
                       }}
-                      className="text-sky-600 dark:text-sky-400 hover:underline font-semibold cursor-pointer"
+                      className="py-2.5 px-4 rounded-xl bg-slate-800 text-slate-300 text-xs font-bold hover:bg-slate-700 transition-colors cursor-pointer"
                     >
-                      نسيت كلمة المرور؟
+                      تعديل البيانات
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isSubmitting}
+                      className="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-700 text-white font-bold text-xs sm:text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                    >
+                      {isSubmitting ? (
+                        <RefreshCw className="w-4 h-4 animate-spin" />
+                      ) : (
+                        <CheckCircle2 className="w-4 h-4" />
+                      )}
+                      <span>تأكيد الرمز وتفعيل الحساب</span>
                     </button>
                   </div>
-                )}
-              </div>
-
-              <button
-                type="submit"
-                className="w-full py-2.5 px-4 mt-1 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs sm:text-sm shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <LogIn className="w-4 h-4" />
-                <span>{activeTab === 'login' ? 'تسجيل الدخول للنظام' : 'إنشاء حساب المريض والدخول'}</span>
-              </button>
+                </>
+              )}
             </form>
 
-            <div className="mt-5 text-center border-t border-slate-100 dark:border-slate-800 pt-4">
-              {activeTab === 'login' ? (
-                <button
-                  type="button"
-                  onClick={handleSwitchToRegister}
-                  className="text-xs text-sky-600 dark:text-sky-400 hover:underline font-semibold cursor-pointer"
-                >
-                  ليس لديك حساب مريض؟ إنشاء حساب جديد
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={handleSwitchToLogin}
-                  className="text-xs text-sky-600 dark:text-sky-400 hover:underline font-semibold cursor-pointer"
-                >
-                  لديك حساب مسبقاً؟ العودة لتسجيل الدخول
-                </button>
-              )}
+            <div className="mt-5 text-center border-t border-slate-800 pt-4">
+              <button
+                type="button"
+                onClick={handleSwitchToLogin}
+                className="text-xs text-sky-400 hover:underline font-semibold cursor-pointer"
+              >
+                لديك حساب مسبقاً؟ العودة لتسجيل الدخول
+              </button>
             </div>
-
           </div>
         )}
 
-        {/* FORGOT PASSWORD CARD */}
+        {/* FORGOT PASSWORD CARD (REAL SERVER OTP + POSTGRES UPDATE) */}
         {activeTab === 'forgot' && (
-          <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm p-6 sm:p-8 my-auto relative">
-            
-            <div className="flex flex-col items-center text-center pb-5 border-b border-slate-100 dark:border-slate-800 mb-5">
-              <div className="w-12 h-12 rounded-xl bg-sky-50 dark:bg-sky-950/60 border border-sky-200 dark:border-sky-800 text-sky-600 dark:text-sky-400 flex items-center justify-center mb-2">
+          <div className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-2xl shadow-sm p-6 sm:p-8 my-auto relative">
+            <div className="flex flex-col items-center text-center pb-5 border-b border-slate-800 mb-5">
+              <div className="w-12 h-12 rounded-xl bg-sky-950/60 border border-sky-800 text-sky-400 flex items-center justify-center mb-2">
                 <KeyRound className="w-6 h-6" />
               </div>
-              <h2 className="text-xl font-bold text-slate-900 dark:text-white">استعادة كلمة المرور</h2>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                التحقق الأمني عبر البريد الإلكتروني المعتمد
+              <h2 className="text-xl font-bold text-white">استعادة كلمة المرور</h2>
+              <p className="text-xs text-slate-400 mt-1">
+                التحقق الأمني عبر رمز OTP حقيقي من الخادم
               </p>
             </div>
 
             {successMessage && (
-              <div className="mb-4 p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200 text-xs flex items-center gap-2">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
-                <span className="font-semibold">{successMessage}</span>
+              <div className="mb-4 p-3 rounded-xl bg-emerald-950/50 border border-emerald-800 text-emerald-200 text-xs flex items-start gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                <div className="space-y-1.5">
+                  <span className="font-semibold block">{successMessage}</span>
+                  {devPreviewUrl && (
+                    <a
+                      href={devPreviewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-sky-300 hover:underline font-bold"
+                    >
+                      <span>فتح رسالة OTP في صندوق المعاينة التجريبي</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
               </div>
             )}
 
             {errorMessage && (
-              <div className="mb-4 p-3 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200 text-xs flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0" />
+              <div className="mb-4 p-3 rounded-xl bg-rose-950/50 border border-rose-800 text-rose-200 text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
                 <span className="font-semibold">{errorMessage}</span>
               </div>
             )}
@@ -830,7 +1054,7 @@ export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({
             {resetStep === 1 && (
               <form onSubmit={handleSendRecoveryCode} className="space-y-4">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
                     البريد الإلكتروني المسجل في النظام *
                   </label>
                   <div className="relative">
@@ -838,20 +1062,21 @@ export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({
                     <input
                       type="email"
                       value={resetEmail}
-                      onChange={(e) => setResetEmail(e.target.value)}
+                      onChange={(e) => setResetEmail(sanitizeInput(e.target.value))}
                       placeholder="user@hospital.com"
                       required
-                      className="w-full pr-10 pl-4 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-sky-600"
+                      className="w-full pr-10 pl-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500 text-right"
+                      dir="ltr"
                     />
                   </div>
                 </div>
 
                 <button
                   type="submit"
-                  disabled={isSendingEmail}
-                  className="w-full py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:bg-slate-400 text-white font-bold text-xs sm:text-sm shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
+                  disabled={isSubmitting}
+                  className="w-full py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:bg-slate-700 text-white font-bold text-xs sm:text-sm shadow-xs transition-colors flex items-center justify-center gap-2 cursor-pointer"
                 >
-                  {isSendingEmail ? (
+                  {isSubmitting ? (
                     <>
                       <RefreshCw className="w-4 h-4 animate-spin" />
                       <span>جارٍ إرسال رمز التحقق...</span>
@@ -859,7 +1084,7 @@ export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({
                   ) : (
                     <>
                       <Send className="w-4 h-4" />
-                      <span>إرسال رمز الاستعادة</span>
+                      <span>إرسال رمز الاستعادة (OTP)</span>
                     </>
                   )}
                 </button>
@@ -868,20 +1093,20 @@ export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({
 
             {resetStep === 2 && (
               <form onSubmit={handleResetPasswordSubmit} className="space-y-4">
-                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs space-y-2">
-                  <span className="text-slate-700 dark:text-slate-300 font-bold block">
+                <div className="p-3.5 rounded-xl bg-slate-950 border border-slate-800 text-xs space-y-2">
+                  <span className="text-slate-300 font-bold block">
                     تم إرسال رمز التحقق المكون من 6 أرقام إلى:
                   </span>
-                  <span className="font-mono text-sky-700 dark:text-sky-300 font-bold block dir-ltr text-right">
+                  <span className="font-mono text-sky-300 font-bold block text-right" dir="ltr">
                     {resetEmail}
                   </span>
                   <button
                     type="button"
-                    disabled={resendCooldown > 0 || isSendingEmail}
+                    disabled={resendCooldown > 0 || isSubmitting}
                     onClick={(e) => handleSendRecoveryCode(e)}
-                    className="text-sky-600 dark:text-sky-400 hover:underline font-bold text-[11px] disabled:text-slate-400 cursor-pointer flex items-center gap-1"
+                    className="text-sky-400 hover:underline font-bold text-[11px] disabled:text-slate-500 cursor-pointer flex items-center gap-1"
                   >
-                    <RefreshCw className={`w-3 h-3 ${isSendingEmail ? 'animate-spin' : ''}`} />
+                    <RefreshCw className={`w-3 h-3 ${isSubmitting ? 'animate-spin' : ''}`} />
                     <span>
                       {resendCooldown > 0 ? `إعادة الإرسال بعد (${resendCooldown} ث)` : 'إعادة إرسال الرمز'}
                     </span>
@@ -889,97 +1114,97 @@ export const LandingAndAuthScreen: React.FC<LandingAndAuthScreenProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
                     أدخل رمز التحقق (6 أرقام) *
                   </label>
                   <input
                     type="text"
+                    inputMode="numeric"
                     maxLength={6}
-                    value={enteredCode}
-                    onChange={(e) => setEnteredCode(e.target.value.trim())}
-                    placeholder="123456"
+                    value={resetOtpCode}
+                    onChange={(e) => setResetOtpCode(normalizeDigits(e.target.value).replace(/\D/g, ''))}
+                    placeholder="••••••"
                     required
-                    className="w-full px-4 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm font-mono tracking-widest text-center text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-sky-600"
+                    className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-base font-mono tracking-[0.35em] text-center text-slate-100 placeholder-slate-600 focus:outline-none focus:border-sky-500"
+                    dir="ltr"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">كلمة المرور الجديدة *</label>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    كلمة المرور الجديدة (6 خانات على الأقل) *
+                  </label>
                   <input
                     type="password"
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
                     placeholder="أدخل كلمة المرور الجديدة..."
                     required
-                    className="w-full px-4 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-sky-600"
+                    minLength={6}
+                    className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
                   />
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">تأكيد كلمة المرور الجديدة *</label>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    تأكيد كلمة المرور الجديدة *
+                  </label>
                   <input
                     type="password"
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     placeholder="أعد إدخال كلمة المرور..."
                     required
-                    className="w-full px-4 py-2.5 rounded-xl bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-sm text-slate-900 dark:text-slate-100 placeholder-slate-400 focus:outline-none focus:border-sky-600"
+                    minLength={6}
+                    className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-700 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-sky-500"
                   />
                 </div>
 
                 <div className="flex gap-2 pt-1">
                   <button
                     type="button"
-                    onClick={() => setResetStep(1)}
-                    className="py-2.5 px-4 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-bold hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors cursor-pointer"
+                    onClick={() => {
+                      setResetStep(1);
+                      resetMessages();
+                    }}
+                    className="py-2.5 px-4 rounded-xl bg-slate-800 text-slate-300 text-xs font-bold hover:bg-slate-700 transition-colors cursor-pointer"
                   >
-                    تغيير البريد
+                    رجوع
                   </button>
                   <button
                     type="submit"
-                    className="flex-1 py-2.5 px-4 rounded-xl bg-sky-600 hover:bg-sky-700 text-white font-bold text-xs sm:text-sm shadow-xs transition-colors flex items-center justify-center gap-1.5 cursor-pointer"
+                    disabled={isSubmitting}
+                    className="flex-1 py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-700 text-white font-bold text-xs sm:text-sm transition-colors flex items-center justify-center gap-2 cursor-pointer"
                   >
-                    <CheckCircle2 className="w-4 h-4" />
-                    <span>تأكيد وحفظ</span>
+                    {isSubmitting ? (
+                      <RefreshCw className="w-4 h-4 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="w-4 h-4" />
+                    )}
+                    <span>تحديث كلمة المرور</span>
                   </button>
                 </div>
               </form>
             )}
 
-            <div className="mt-5 text-center border-t border-slate-100 dark:border-slate-800 pt-4">
+            <div className="mt-5 text-center border-t border-slate-800 pt-4">
               <button
                 type="button"
-                onClick={() => {
-                  setActiveTab('login');
-                  setErrorMessage('');
-                  setSuccessMessage('');
-                }}
-                className="text-xs text-sky-600 dark:text-sky-400 hover:underline font-semibold flex items-center justify-center gap-1.5 mx-auto cursor-pointer"
+                onClick={handleSwitchToLogin}
+                className="text-xs text-slate-400 hover:text-white inline-flex items-center gap-1.5 font-semibold cursor-pointer"
               >
                 <ArrowRight className="w-3.5 h-3.5" />
-                <span>العودة لشاشة تسجيل الدخول</span>
+                <span>العودة لتسجيل الدخول</span>
               </button>
             </div>
-
           </div>
         )}
-
       </main>
 
-      {/* Institutional Footer */}
-      <footer className="border-t py-4 text-center text-xs transition-colors border-slate-800/90 bg-slate-900 text-slate-400">
-        <div className="max-w-7xl mx-auto px-4 flex flex-col sm:flex-row items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <span className="font-bold text-white">مشفى الرحمة التخصصي</span>
-            <span aria-hidden="true">·</span>
-            <span>نظام الإدارة والرعاية الصحية السريرية</span>
-          </div>
-          <span className="text-[11px] text-slate-500">
-            المنظومة موثقة ومعتمدة وفق معايير الأمان ISO-27001 وحماية بيانات المرضى
-          </span>
-        </div>
+      {/* Footer */}
+      <footer className="border-t border-slate-800/80 py-4 text-center text-[11px] text-slate-500">
+        مشفى الرحمة التخصصي © {new Date().getFullYear()} — جميع الحقوق محفوظة
       </footer>
-
     </div>
   );
 };

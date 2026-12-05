@@ -253,3 +253,17 @@ export const auditLogs = pgTable("audit_logs", {
   ipAddress: text("ip_address"),
   timestamp: timestamp("timestamp").defaultNow(),
 });
+
+// 15. Cryptographic Server-Side OTP Verification Codes (Hashed, Expiring, Single-Use)
+export const otpCodes = pgTable("otp_codes", {
+  id: text("id").primaryKey(),
+  email: text("email").notNull(),
+  purpose: text("purpose").notNull(), // REGISTER, LOGIN_2FA, PASSWORD_RESET
+  codeHash: text("code_hash").notNull(),
+  payloadJson: jsonb("payload_json"),
+  attempts: integer("attempts").notNull().default(0),
+  maxAttempts: integer("max_attempts").notNull().default(5),
+  expiresAt: timestamp("expires_at").notNull(),
+  usedAt: timestamp("used_at"),
+  createdAt: timestamp("created_at").defaultNow(),
+});

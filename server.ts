@@ -21,21 +21,98 @@ import {
 import { db } from './src/db/index.ts';
 import * as schema from './src/db/schema.ts';
 import { eq } from 'drizzle-orm';
-import { seedDatabaseIfEmpty, ensureDatabaseTablesExist } from './src/db/seed.ts';
+import { seedDatabaseIfEmpty, ensureDatabaseTablesExist, DEFAULT_ACCOUNTS_SEED_LIST } from './src/db/seed.ts';
 import bcrypt from 'bcryptjs';
+import {
+  requireAuth,
+  enforceRole,
+  signAuthToken,
+  revokeAuthToken,
+  invalidateUserTokens,
+  hashSecret,
+  verifySecret,
+  type SystemRole,
+} from './src/server/auth.ts';
+import { sendOtpEmail, getOtpEmailProviderInfo } from './src/server/otpMailer.ts';
+import {
+  createOtpChallenge,
+  verifyAndConsumeOtp,
+  checkOtpResendCooldown,
+} from './src/server/otpStore.ts';
 
 dotenv.config();
 
-// Default official accounts dictionary
-const DEFAULT_SYSTEM_ACCOUNTS: Record<string, { role: string; name: string; pass: string; salt?: string; passHash?: string; registeredAt?: string }> = {
-  'admin@hospital.com': { role: 'admin', name: 'د. خالد العمري (المدير العام)', pass: 'admin123' },
-  'admin@carehospital.com': { role: 'admin', name: 'د. خالد العمري (المدير)', pass: 'admin123' },
-  'doctor@hospital.com': { role: 'doctor', name: 'د. سارة السعيد (استشارية القلب)', pass: 'doctor123' },
-  'sara.s@carehospital.com': { role: 'doctor', name: 'د. سارة السعيد', pass: 'doctor123' },
-  'staff@hospital.com': { role: 'staff', name: 'أحمد البقمي (موظف الاستقبال)', pass: 'staff123' },
-  'reception@carehospital.com': { role: 'staff', name: 'أحمد البقمي (استقبال)', pass: 'staff123' },
-  'm.otaibi@gmail.com': { role: 'patient', name: 'محمد عبد الله العتيبي', pass: '1234' },
-};
+interface StoredAccount {
+  role: SystemRole;
+  name: string;
+  passHash: string;
+  phone?: string;
+  nationalId?: string;
+  department?: string;
+  registeredAt?: string;
+  provisionedByAdmin?: boolean;
+  isEmailVerified?: boolean;
+}
+
+// Build bcrypt-hashed default accounts dictionary (never stores plaintext passwords)
+function buildHashedDefaultAccounts(): Record<string, StoredAccount> {
+  const result: Record<string, StoredAccount> = {};
+  for (const acc of DEFAULT_ACCOUNTS_SEED_LIST) {
+    const cleanEmail = acc.email.trim().toLowerCase();
+    result[cleanEmail] = {
+      role: acc.role.toLowerCase() as SystemRole,
+      name: acc.fullName,
+      passHash: bcrypt.hashSync(acc.plainPass, 10),
+      phone: acc.phone,
+      isEmailVerified: true,
+    };
+  }
+  return result;
+}
+
+const DEFAULT_SYSTEM_ACCOUNTS: Record<string, StoredAccount> = buildHashedDefaultAccounts();
+
+// Sanitize loaded accounts so any legacy plaintext `pass` is upgraded to bcrypt `passHash` and removed
+function normalizeStoredAccounts(rawAccounts: Record<string, any> | undefined): Record<string, StoredAccount> {
+  const merged: Record<string, StoredAccount> = { ...DEFAULT_SYSTEM_ACCOUNTS };
+  if (!rawAccounts || typeof rawAccounts !== 'object') return merged;
+
+  for (const [emailKey, raw] of Object.entries(rawAccounts)) {
+    const cleanEmail = emailKey.trim().toLowerCase();
+    if (!raw || typeof raw !== 'object') continue;
+
+    let passHash = '';
+    if (typeof raw.passHash === 'string' && (raw.passHash.startsWith('$2a$') || raw.passHash.startsWith('$2b$'))) {
+      passHash = raw.passHash;
+    } else if (typeof raw.pass === 'string' && (raw.pass.startsWith('$2a$') || raw.pass.startsWith('$2b$'))) {
+      passHash = raw.pass;
+    } else if (typeof raw.pass === 'string' && raw.pass.length > 0) {
+      passHash = bcrypt.hashSync(raw.pass, 10);
+    } else if (merged[cleanEmail]?.passHash) {
+      passHash = merged[cleanEmail].passHash;
+    }
+
+    if (!passHash) continue;
+
+    const rawRole = String(raw.role || 'patient').toLowerCase();
+    const role: SystemRole = ['admin', 'doctor', 'staff', 'patient'].includes(rawRole)
+      ? (rawRole as SystemRole)
+      : 'patient';
+
+    merged[cleanEmail] = {
+      role,
+      name: raw.name || cleanEmail,
+      passHash,
+      phone: raw.phone || '',
+      nationalId: raw.nationalId || '',
+      department: raw.department,
+      registeredAt: raw.registeredAt,
+      provisionedByAdmin: Boolean(raw.provisionedByAdmin),
+      isEmailVerified: raw.isEmailVerified !== false,
+    };
+  }
+  return merged;
+}
 
 // Initial audit logs
 const INITIAL_AUDIT_LOGS = [
@@ -47,7 +124,7 @@ const INITIAL_AUDIT_LOGS = [
     userRole: 'admin',
     action: 'LOGIN',
     targetResource: 'AUTH_GATEWAY',
-    details: 'تسجيل دخول موثوق إلى بوابة إدارة النظام (TLS 1.3 / HSTS Enforced)',
+    details: 'تسجيل دخول موثوق إلى بوابة إدارة النظام (JWT HS256 + Bcrypt + OTP)',
     status: 'SUCCESS',
     ipAddress: '192.168.1.10'
   },
@@ -101,7 +178,7 @@ const DB_FILE_PATH = path.join(DATA_DIR, 'hospital_db.json');
 interface DatabaseStore {
   version: number;
   lastUpdated: string;
-  accounts: Record<string, any>;
+  accounts: Record<string, StoredAccount>;
   patients: any[];
   doctors: any[];
   appointments: any[];
@@ -126,11 +203,10 @@ function initDatabaseStore(): DatabaseStore {
     if (fs.existsSync(DB_FILE_PATH)) {
       const content = fs.readFileSync(DB_FILE_PATH, 'utf-8');
       const parsed = JSON.parse(content);
-      // Ensure all collections exist
-      return {
+      const normalizedStore: DatabaseStore = {
         version: parsed.version || 1,
         lastUpdated: parsed.lastUpdated || new Date().toISOString(),
-        accounts: { ...DEFAULT_SYSTEM_ACCOUNTS, ...(parsed.accounts || {}) },
+        accounts: normalizeStoredAccounts(parsed.accounts),
         patients: Array.isArray(parsed.patients) ? parsed.patients : [...mockPatients],
         doctors: Array.isArray(parsed.doctors) ? parsed.doctors : [...mockDoctors],
         appointments: Array.isArray(parsed.appointments) ? parsed.appointments : [...mockAppointments],
@@ -145,12 +221,14 @@ function initDatabaseStore(): DatabaseStore {
         abnormalFlags: Array.isArray(parsed.abnormalFlags) ? parsed.abnormalFlags : [...mockAbnormalLabFlags],
         auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs : [...INITIAL_AUDIT_LOGS],
       };
+      // Rewrite file so legacy plaintext passwords are purged from disk
+      fs.writeFileSync(DB_FILE_PATH, JSON.stringify(normalizedStore, null, 2), 'utf-8');
+      return normalizedStore;
     }
   } catch (err) {
     console.warn('Failed to read existing database file, falling back to initial state:', err);
   }
 
-  // Create fresh initial store
   const freshStore: DatabaseStore = {
     version: 1,
     lastUpdated: new Date().toISOString(),
@@ -215,6 +293,18 @@ function saveDb() {
   }
 }
 
+function resolvePatientIdForAccount(email: string, fullName?: string): string {
+  const cleanEmail = email.trim().toLowerCase();
+  const matched = dbStore.patients.find(
+    (p) =>
+      (p.accountEmail && p.accountEmail.trim().toLowerCase() === cleanEmail) ||
+      (fullName && p.fullName && p.fullName.trim() === fullName.trim())
+  );
+  if (matched) return matched.id;
+  if (cleanEmail === 'm.otaibi@gmail.com') return 'pat-1';
+  return `pat-${cleanEmail}`;
+}
+
 async function startServer() {
   const app = express();
   const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
@@ -222,11 +312,28 @@ async function startServer() {
   // Essential for Render, Cloudflare, Cloud Run proxies to correctly identify HTTPS
   app.set('trust proxy', 1);
 
-  // CORS & Preflight Handling for Multi-Host and Cloud Deployments (Render / External Clients)
+  // Strict Origin-Checked CORS (Never wildcard on authenticated endpoints)
   app.use((req, res, next) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-user-role, x-patient-id, role, Accept');
+    const origin = req.headers.origin;
+    const host = req.headers['x-forwarded-host'] || req.headers.host;
+    const allowedOrigins = new Set<string>([
+      'http://localhost:3000',
+      'http://127.0.0.1:3000',
+    ]);
+    if (host) {
+      allowedOrigins.add(`https://${host}`);
+      allowedOrigins.add(`http://${host}`);
+    }
+    if (process.env.APP_URL) allowedOrigins.add(process.env.APP_URL.replace(/\/$/, ''));
+    if (process.env.RENDER_EXTERNAL_URL) allowedOrigins.add(process.env.RENDER_EXTERNAL_URL.replace(/\/$/, ''));
+
+    if (origin && allowedOrigins.has(origin.replace(/\/$/, ''))) {
+      res.setHeader('Access-Control-Allow-Origin', origin);
+      res.setHeader('Vary', 'Origin');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, PATCH, OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+    }
+
     if (req.method === 'OPTIONS') {
       return res.sendStatus(204);
     }
@@ -237,13 +344,10 @@ async function startServer() {
   app.use((req, res, next) => {
     res.setHeader('Strict-Transport-Security', 'max-age=63072000; includeSubDomains; preload');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('X-Frame-Options', 'SAMEORIGIN');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-    res.setHeader('X-XSS-Protection', '1; mode=block');
 
     const forwardedProto = req.headers['x-forwarded-proto'];
     if (process.env.NODE_ENV === 'production' && forwardedProto && forwardedProto !== 'https') {
-      // 307 preserves HTTP method (POST/PUT) and payload across redirect
       return res.redirect(req.method === 'GET' ? 301 : 307, `https://${req.headers.host}${req.url}`);
     }
 
@@ -278,70 +382,54 @@ async function startServer() {
     });
   });
 
-  app.get('/api/security-status', (req, res) => {
+  app.get('/api/security-status', requireAuth, (req, res) => {
+    const otpInfo = getOtpEmailProviderInfo();
     res.json({
       httpsEnforced: true,
       hstsEnabled: true,
       hstsHeader: 'Strict-Transport-Security: max-age=63072000; includeSubDomains; preload',
-      reverseProxyFix: 'trust proxy enabled (eliminates 302 downgrade loops on Render/Cloudflare)',
-      idorProtection: 'ACTIVE_SERVER_SIDE_ID_VERIFICATION',
-      passwordSecurity: 'SALTED_HASH_PROTECTED',
+      reverseProxyFix: 'trust proxy enabled',
+      authProtocol: 'JWT_HS256_SERVER_VERIFIED_BEARER',
+      otpVerification: otpInfo.configured ? `ACTIVE_EMAIL_OTP (${otpInfo.provider.toUpperCase()})` : 'EMAIL_PROVIDER_PENDING_CONFIG',
+      idorProtection: 'ACTIVE_JWT_OWNERSHIP_ENFORCEMENT',
+      passwordSecurity: 'BCRYPT_SALTED_HASH_SERVER_ONLY',
       sessionTimeoutPolicy: '15_MINUTES_INACTIVITY_AUTO_LOCK',
       clinicalAuditLogging: 'ACTIVE_HIPAA_COMPLIANT',
       serverTime: new Date().toISOString(),
-      renderColdStartAdvice: 'خدمات Render المجانية تنام بعد 15 دقيقة خمول؛ يوصى بطلب /api/health قبل موعد العرض بـ 3 دقائق.'
     });
   });
 
-  // =================== SERVER-SIDE RBAC & AUTHORIZATION ===================
-  type SystemRole = 'admin' | 'doctor' | 'staff' | 'patient';
-
-  function getRequestRole(req: express.Request): SystemRole {
-    const headerRole = (req.headers['x-user-role'] || req.headers['role'] || req.query.user_role) as string;
-    if (headerRole) {
-      const normalized = headerRole.toLowerCase().trim();
-      if (['admin', 'doctor', 'staff', 'patient'].includes(normalized)) {
-        return normalized as SystemRole;
-      }
-    }
-    return 'patient';
-  }
-
-  function getRequestPatientId(req: express.Request): string {
-    return ((req.headers['x-patient-id'] as string) || (req.query.patient_id as string) || 'pat-1').trim();
-  }
-
-  function enforceRole(allowedRoles: SystemRole[]) {
-    return (req: express.Request, res: express.Response, next: express.NextFunction) => {
-      const currentRole = getRequestRole(req);
-      if (!allowedRoles.includes(currentRole)) {
-        return res.status(403).json({
-          success: false,
-          error: `غير مصرح بالوصول: هذا الإجراء محمي ويتطلب صلاحية [${allowedRoles.join(' أو ')}]، بينما دورك الحالي هو [${currentRole}].`,
-          code: 'FORBIDDEN_ROLE_ACCESS',
-          endpoint: req.originalUrl || req.path,
-          currentRole,
-          allowedRoles,
-          timestamp: new Date().toISOString()
-        });
-      }
-      next();
-    };
+  // Helper: read verified user role/patientId strictly from server-verified JWT (never from spoofable client headers)
+  function getAuthUser(req: express.Request) {
+    return req.authUser!;
   }
 
   // =================== ZOD DTO VALIDATION SCHEMAS ===================
-  const registerSchema = z.object({
+  const registerOtpRequestSchema = z.object({
     email: z.string().email('البريد الإلكتروني غير صالح'),
-    pass: z.string().min(4, 'كلمة المرور يجب أن ألا تقل عن 4 خانات'),
-    fullName: z.string().min(3, 'الاسم الكامل مطلوب'),
+    pass: z.string().min(6, 'كلمة المرور يجب ألا تقل عن 6 خانات'),
+    fullName: z.string().min(3, 'الاسم الكامل مطلوب (3 أحرف على الأقل)'),
     role: z.string().optional(),
     phone: z.string().optional(),
     nationalId: z.string().optional(),
-    salt: z.string().optional(),
-    passHash: z.string().optional(),
     age: z.number().optional(),
     gender: z.string().optional(),
     bloodType: z.string().optional(),
+  });
+
+  const otpVerifySchema = z.object({
+    email: z.string().email('البريد الإلكتروني غير صالح'),
+    otp: z.string().regex(/^\d{6}$/, 'رمز التحقق يجب أن يتكون من 6 أرقام'),
+  });
+
+  const forgotPasswordRequestSchema = z.object({
+    email: z.string().email('البريد الإلكتروني غير صالح'),
+  });
+
+  const forgotPasswordResetSchema = z.object({
+    email: z.string().email('البريد الإلكتروني غير صالح'),
+    otp: z.string().regex(/^\d{6}$/, 'رمز التحقق يجب أن يتكون من 6 أرقام'),
+    newPassword: z.string().min(6, 'كلمة المرور الجديدة يجب ألا تقل عن 6 خانات'),
   });
 
   const doctorSchema = z.object({
@@ -389,9 +477,106 @@ async function startServer() {
     status: z.string().optional(),
   });
 
-  // =================== MULTI-DEVICE AUTH & USER ACCOUNTS ===================
-  app.get('/api/auth/accounts', async (req, res) => {
-    // Sanitize accounts list to prevent exposing passwords
+  // Helper: Look up account from PostgreSQL first, then hashed server store
+  async function findAccountByEmail(cleanEmail: string): Promise<{
+    email: string;
+    role: SystemRole;
+    name: string;
+    passwordHash: string;
+    fromPg: boolean;
+  } | null> {
+    if (process.env.DATABASE_URL || process.env.SQL_HOST) {
+      try {
+        const queryPromise = db
+          .select()
+          .from(schema.accounts)
+          .where(eq(schema.accounts.email, cleanEmail))
+          .limit(1);
+
+        const timeoutPromise = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('PostgreSQL Query Timeout')), 2500)
+        );
+
+        const rows = (await Promise.race([queryPromise, timeoutPromise])) as any[];
+        if (rows && rows.length > 0) {
+          const row = rows[0];
+          const normalizedRole = String(row.role || 'patient').toLowerCase() as SystemRole;
+          return {
+            email: cleanEmail,
+            role: ['admin', 'doctor', 'staff', 'patient'].includes(normalizedRole) ? normalizedRole : 'patient',
+            name: row.fullName || cleanEmail,
+            passwordHash: row.password,
+            fromPg: true,
+          };
+        }
+      } catch (pgErr) {
+        console.warn('[Auth] PostgreSQL lookup note:', pgErr);
+      }
+    }
+
+    const storeAcc = dbStore.accounts[cleanEmail];
+    if (storeAcc && storeAcc.passHash) {
+      return {
+        email: cleanEmail,
+        role: storeAcc.role,
+        name: storeAcc.name,
+        passwordHash: storeAcc.passHash,
+        fromPg: false,
+      };
+    }
+
+    return null;
+  }
+
+  // =================== REAL JWT + BCRYPT + EMAIL OTP AUTHENTICATION ===================
+
+  // Public auth capability status (no PII, no secrets)
+  app.get('/api/auth/status', (req, res) => {
+    const emailInfo = getOtpEmailProviderInfo();
+    res.json({
+      success: true,
+      authMethod: 'JWT_HS256_BCRYPT_OTP',
+      otpEmailConfigured: emailInfo.configured,
+      otpEmailProvider: emailInfo.provider,
+    });
+  });
+
+  // Verified current session endpoint
+  app.get('/api/auth/me', requireAuth, (req, res) => {
+    const authUser = getAuthUser(req);
+    res.json({
+      success: true,
+      user: {
+        email: authUser.sub,
+        role: authUser.role,
+        name: authUser.name,
+        patientId: authUser.patientId,
+      },
+    });
+  });
+
+  // Server-side logout & immediate JWT revocation
+  app.post('/api/auth/logout', requireAuth, (req, res) => {
+    const authUser = getAuthUser(req);
+    revokeAuthToken(authUser.jti);
+    dbStore.auditLogs.unshift({
+      id: `aud-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      userId: authUser.sub,
+      userName: authUser.name,
+      userRole: authUser.role,
+      action: 'LOGOUT',
+      targetResource: 'AUTH_GATEWAY',
+      details: 'تسجيل خروج آمن وإلغاء صلاحية رمز الجلسة (JWT Revoked) على الخادم',
+      status: 'SUCCESS',
+      ipAddress: req.ip || '127.0.0.1',
+    });
+    saveDb();
+    res.json({ success: true, message: 'تم تسجيل الخروج وإلغاء الجلسة بنجاح' });
+  });
+
+  // Admin-only account directory (prevents public email/role enumeration)
+  app.get('/api/auth/accounts', enforceRole(['admin']), async (req, res) => {
     const sanitizedAccounts: Record<string, { role: string; name: string }> = {};
     for (const [key, acc] of Object.entries(dbStore.accounts)) {
       sanitizedAccounts[key] = {
@@ -400,7 +585,6 @@ async function startServer() {
       };
     }
 
-    // Also include accounts from PostgreSQL if connected (ensures sync across devices)
     if (process.env.DATABASE_URL || process.env.SQL_HOST) {
       try {
         const pgRows = await db
@@ -418,9 +602,7 @@ async function startServer() {
             name: row.fullName,
           };
         }
-      } catch (pgErr) {
-        // Safe fallback
-      }
+      } catch {}
     }
 
     res.json({
@@ -430,17 +612,20 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/register', async (req, res) => {
-    // 1. Zod Validation & Sanitization DTO
-    const validationResult = registerSchema.safeParse(req.body);
+  // STEP 1 OF PATIENT REGISTRATION: Validate input, hash password, create cryptographic OTP, send Email OTP
+  app.post('/api/auth/register/request-otp', async (req, res) => {
+    const validationResult = registerOtpRequestSchema.safeParse({
+      ...req.body,
+      pass: req.body.pass || req.body.password,
+    });
     if (!validationResult.success) {
       const errorMsg = validationResult.error.issues.map(e => e.message).join(' - ');
-      return res.status(400).json({ success: false, error: `خطأ في صحة المدخلات (Zod Validation): ${errorMsg}` });
+      return res.status(400).json({ success: false, error: errorMsg });
     }
 
-    const { email, pass, fullName, role, phone, nationalId, salt, passHash } = validationResult.data;
+    const { email, pass, fullName, role, phone, nationalId, age, gender, bloodType } = validationResult.data;
 
-    // Security Rule 1: Public Registration is strictly forbidden for Doctors, Staff, Receptionists, and Admins
+    // Public Registration is strictly limited to Patient role
     if (role && role.toLowerCase().trim() !== 'patient') {
       dbStore.auditLogs.unshift({
         id: `sec-${Date.now()}`,
@@ -455,64 +640,142 @@ async function startServer() {
         ipAddress: req.ip || '127.0.0.1',
       });
       saveDb();
-
-      return res.status(403).json({ 
-        success: false, 
-        error: 'محظور أمنياً: التسجيل العام مخصص لإنشاء حسابات المرضى المراجعين فقط. حسابات الأطباء والكوادر الطبية والإدارية تُنشأ حصراً من قِبل إدارة المشفى عبر لوحة التحكم المركزية.',
-        code: 'ADMIN_PROVISIONING_REQUIRED' 
+      return res.status(403).json({
+        success: false,
+        error: 'التسجيل العام مخصص لحسابات المرضى المراجعين فقط. حسابات الأطباء والكوادر تُنشأ حصراً من إدارة المشفى.',
+        code: 'ADMIN_PROVISIONING_REQUIRED',
       });
     }
 
-    const cleanEmail = String(email).trim().toLowerCase();
-    const cleanName = String(fullName).trim();
-    const cleanPass = String(pass);
+    const cleanEmail = email.trim().toLowerCase();
+    const cleanName = fullName.trim();
 
-    // Check duplicate in dbStore
-    if (dbStore.accounts[cleanEmail]) {
-      return res.status(400).json({ success: false, error: 'هذا البريد مسجل مسبقاً بالنظام' });
+    // Check duplicate in PostgreSQL or store
+    const existingAccount = await findAccountByEmail(cleanEmail);
+    if (existingAccount) {
+      return res.status(409).json({
+        success: false,
+        error: 'هذا البريد الإلكتروني مسجل مسبقاً في النظام. يرجى تسجيل الدخول.',
+      });
     }
 
-    // Check duplicate in PostgreSQL
-    if (process.env.DATABASE_URL || process.env.SQL_HOST) {
-      try {
-        const existing = await db
-          .select()
-          .from(schema.accounts)
-          .where(eq(schema.accounts.email, cleanEmail))
-          .limit(1);
-        if (existing.length > 0) {
-          return res.status(400).json({ success: false, error: 'هذا البريد مسجل مسبقاً بالنظام' });
-        }
-      } catch (err) {
-        // Safe fallback
-      }
+    const cooldownSecs = checkOtpResendCooldown(cleanEmail, 'REGISTER');
+    if (cooldownSecs > 0) {
+      return res.status(429).json({
+        success: false,
+        error: `يرجى الانتظار ${cooldownSecs} ثانية قبل طلب رمز تحقق جديد.`,
+        cooldownSeconds: cooldownSecs,
+      });
     }
 
-    // Always enforce PATIENT role for self-registration
-    const newAccount = {
+    // Hash password immediately before persisting pending registration payload
+    const passwordHash = await hashSecret(pass.trim());
+
+    const challenge = await createOtpChallenge({
+      email: cleanEmail,
+      purpose: 'REGISTER',
+      payload: {
+        fullName: cleanName,
+        passwordHash,
+        phone: phone ? phone.trim() : '',
+        nationalId: nationalId ? nationalId.trim() : '',
+        age: Number(age) || 30,
+        gender: gender || 'ذكر',
+        bloodType: bloodType || 'A+',
+      },
+    });
+
+    const mailResult = await sendOtpEmail({
+      to: cleanEmail,
+      otpCode: challenge.plainOtp,
+      purpose: 'REGISTER',
+      recipientName: cleanName,
+    });
+
+    if (!mailResult.delivered) {
+      return res.status(503).json({
+        success: false,
+        error: mailResult.error || 'تعذر إرسال رمز التحقق إلى البريد الإلكتروني حالياً.',
+        code: 'OTP_EMAIL_UNCONFIGURED',
+      });
+    }
+
+    res.json({
+      success: true,
+      otpRequired: true,
+      email: cleanEmail,
+      expiresInSeconds: 300,
+      provider: mailResult.provider,
+      ...(mailResult.provider === 'ethereal' && mailResult.previewUrl ? { previewUrl: mailResult.previewUrl } : {}),
+      message: `تم إرسال رمز التحقق المكون من 6 أرقام إلى بريدك الإلكتروني (${cleanEmail}). الرمز صالح لمدة 5 دقائق.`,
+    });
+  });
+
+  // STEP 2 OF PATIENT REGISTRATION: Verify hashed OTP on server, create verified account in PostgreSQL, issue JWT
+  app.post('/api/auth/register/verify-otp', async (req, res) => {
+    const validation = otpVerifySchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({
+        success: false,
+        error: validation.error.issues.map(e => e.message).join(' - '),
+      });
+    }
+
+    const cleanEmail = validation.data.email.trim().toLowerCase();
+    const otpCheck = await verifyAndConsumeOtp({
+      email: cleanEmail,
+      purpose: 'REGISTER',
+      code: validation.data.otp,
+    });
+
+    if (!otpCheck.ok) {
+      return res.status(400).json({
+        success: false,
+        error: otpCheck.error,
+        code: otpCheck.code,
+        attemptsLeft: otpCheck.attemptsLeft,
+      });
+    }
+
+    const pending = otpCheck.payload;
+    if (!pending || !pending.fullName || !pending.passwordHash) {
+      return res.status(400).json({
+        success: false,
+        error: 'بيانات التسجيل غير مكتملة. يرجى إعادة التسجيل من البداية.',
+      });
+    }
+
+    // Re-verify uniqueness atomically before creation
+    const existing = await findAccountByEmail(cleanEmail);
+    if (existing) {
+      return res.status(409).json({
+        success: false,
+        error: 'هذا البريد الإلكتروني مسجل مسبقاً في النظام.',
+      });
+    }
+
+    const cleanName = String(pending.fullName).trim();
+    const newAccount: StoredAccount = {
       role: 'patient',
       name: cleanName,
-      pass: cleanPass,
-      phone: phone ? String(phone).trim() : '',
-      nationalId: nationalId ? String(nationalId).trim() : '',
-      salt: salt || '',
-      passHash: passHash || '',
+      passHash: String(pending.passwordHash),
+      phone: pending.phone || '',
+      nationalId: pending.nationalId || '',
       registeredAt: new Date().toISOString(),
+      isEmailVerified: true,
     };
 
-    // 1. Save in local memory/file store
     dbStore.accounts[cleanEmail] = newAccount;
 
-    // Self-registered patients start as Provisional (بانتظار التحقق والمطابقة بالاستقبال)
     const provisionalPatientProfile = {
       id: `pat-${Date.now()}`,
-      fileNumber: `PRV-${Math.floor(10000 + Math.random() * 90000)}`, // Provisional File Number until Reception verifies MRN
-      fullName: newAccount.name,
-      age: Number(req.body.age) || 30,
-      gender: req.body.gender || 'ذكر',
+      fileNumber: `PRV-${Math.floor(10000 + Math.random() * 90000)}`,
+      fullName: cleanName,
+      age: Number(pending.age) || 30,
+      gender: pending.gender || 'ذكر',
       phone: newAccount.phone || cleanEmail,
       nationalId: newAccount.nationalId || '',
-      bloodType: req.body.bloodType || 'A+',
+      bloodType: pending.bloodType || 'A+',
       accountEmail: cleanEmail,
       isVerifiedByReception: false,
       verificationStatus: 'بانتظار التحقق والمطابقة بالاستقبال',
@@ -520,19 +783,17 @@ async function startServer() {
       lastVisitDate: new Date().toISOString().split('T')[0],
       status: 'active',
       assignedDoctor: 'د. سارة السعيد',
-      medicalHistory: ['حساب إلكتروني مسجل ذاتياً عبر بوابة المرضى - بانتظار إبراز الهوية وتأكيد الملف بالاستقبال'],
+      medicalHistory: ['حساب موثّق عبر البريد الإلكتروني (OTP) - بانتظار مطابقة الهوية بالاستقبال'],
       activeAllergies: [],
       vitals: { bloodPressure: '120/80', heartRate: 72, temperature: 36.8, weight: 70 },
     };
     dbStore.patients.unshift(provisionalPatientProfile);
 
-    // 2. Persist to PostgreSQL cloud database with bcrypt hashing (Vital for Render persistence)
     if (process.env.DATABASE_URL || process.env.SQL_HOST) {
       try {
-        const hashedPassword = await bcrypt.hash(cleanPass, 10);
         await db.insert(schema.accounts).values({
           email: cleanEmail,
-          password: hashedPassword,
+          password: newAccount.passHash,
           fullName: cleanName,
           role: 'PATIENT',
           phone: newAccount.phone,
@@ -552,48 +813,66 @@ async function startServer() {
           admissionDate: provisionalPatientProfile.createdDate,
           verificationStatus: provisionalPatientProfile.verificationStatus,
         }).onConflictDoNothing();
-
-        console.log(`[Register] Successfully stored patient (${cleanEmail}) into PostgreSQL database with bcrypt hash.`);
       } catch (pgErr) {
-        console.warn('[Register] PostgreSQL insert note (safe fallback):', pgErr);
+        console.warn('[Register Verify OTP] PostgreSQL insert note:', pgErr);
       }
     }
 
-    // Add audit log
     dbStore.auditLogs.unshift({
       id: `aud-${Date.now()}`,
       timestamp: new Date().toISOString(),
       userId: cleanEmail,
-      userName: newAccount.name,
+      userName: cleanName,
       userRole: 'patient',
-      action: 'PATIENT_SELF_REGISTER',
+      action: 'PATIENT_OTP_VERIFIED_REGISTER',
       targetResource: 'PATIENT_PORTAL',
-      details: `تسجيل حساب مريض مراجع جديد (${newAccount.name}) - الملف المبدئي (${provisionalPatientProfile.fileNumber}) بانتظار توثيق الاستقبال`,
+      details: `تفعيل وإنشاء حساب مريض موثّق بالبريد الإلكتروني (Email OTP) - الملف (${provisionalPatientProfile.fileNumber})`,
       status: 'SUCCESS',
       ipAddress: req.ip || '127.0.0.1',
     });
 
     saveDb();
 
+    const { token, expiresInSeconds } = signAuthToken({
+      email: cleanEmail,
+      role: 'patient',
+      name: cleanName,
+      patientId: provisionalPatientProfile.id,
+    });
+
     res.status(201).json({
       success: true,
-      message: 'تم إنشاء حساب المريض بنجاح، ويمكنك حجز المواعيد ومتابعة السجلات فوراً',
+      message: 'تم التحقق من البريد الإلكتروني وإنشاء حسابك بنجاح!',
+      token,
+      expiresInSeconds,
       user: {
         email: cleanEmail,
         role: 'patient',
-        name: newAccount.name,
+        name: cleanName,
+        patientId: provisionalPatientProfile.id,
+        token,
       },
       patient: provisionalPatientProfile,
       version: dbStore.version,
     });
   });
 
-  // Rate limiting store for anti-brute force attacks (10 attempts per 15 minutes, demo accounts immune)
+  // Block unverified direct registration bypass
+  app.post('/api/auth/register', (req, res) => {
+    res.status(400).json({
+      success: false,
+      error: 'التسجيل يتطلب التحقق عبر رمز البريد الإلكتروني (OTP). يرجى استخدام خطوات التسجيل بالتحقق.',
+      code: 'OTP_VERIFICATION_REQUIRED',
+    });
+  });
+
+  // Rate limiting store for anti-brute force attacks (10 attempts per 15 minutes)
   const loginAttemptsStore: Record<string, { attempts: number; lockUntil: number }> = {};
 
   app.post('/api/auth/login', async (req, res) => {
     const email = req.body.email;
     const pass = req.body.pass || req.body.password;
+    const requireOtp = Boolean(req.body.requireOtp);
 
     if (!email || !pass) {
       return res.status(400).json({ success: false, error: 'يرجى إدخال البريد الإلكتروني وكلمة المرور' });
@@ -605,92 +884,22 @@ async function startServer() {
     const rateLimitKey = `${clientIp}_${cleanEmail}`;
     const now = Date.now();
 
-    const isOfficialDemoAccount = Boolean(DEFAULT_SYSTEM_ACCOUNTS[cleanEmail]);
-
-    // Check rate limit lock (skip lockout for official demo accounts to prevent locking out users)
-    if (!isOfficialDemoAccount && loginAttemptsStore[rateLimitKey] && loginAttemptsStore[rateLimitKey].lockUntil > now) {
+    if (loginAttemptsStore[rateLimitKey] && loginAttemptsStore[rateLimitKey].lockUntil > now) {
       const remainingMinutes = Math.ceil((loginAttemptsStore[rateLimitKey].lockUntil - now) / 60000);
       return res.status(429).json({
         success: false,
-        error: `تم حظر محاولات التخمين (Rate Limiting): تم تجاوز الحد المسموح لمحاولات تسجيل الدخول. يرجى الانتظار ${remainingMinutes} دقيقة.`,
-        code: 'RATE_LIMIT_EXCEEDED'
+        error: `تم تجاوز الحد المسموح لمحاولات تسجيل الدخول. يرجى الانتظار ${remainingMinutes} دقيقة.`,
+        code: 'RATE_LIMIT_EXCEEDED',
       });
     }
 
-    // Step 1: Look up account from PostgreSQL schema.accounts if database is connected
-    let pgAccount: any = null;
-    if (process.env.DATABASE_URL || process.env.SQL_HOST) {
-      try {
-        const queryPromise = db
-          .select()
-          .from(schema.accounts)
-          .where(eq(schema.accounts.email, cleanEmail))
-          .limit(1);
-
-        const timeoutPromise = new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('PostgreSQL Query Timeout')), 2500)
-        );
-
-        const rows = (await Promise.race([queryPromise, timeoutPromise])) as any[];
-        if (rows && rows.length > 0) {
-          pgAccount = rows[0];
-        }
-      } catch (pgErr) {
-        console.warn('[Auth Controller] PostgreSQL accounts lookup note:', pgErr);
-      }
+    const account = await findAccountByEmail(cleanEmail);
+    if (!account) {
+      return res.status(401).json({ success: false, error: 'البريد الإلكتروني أو كلمة المرور غير صحيحة' });
     }
 
-    // Step 2: Look up account from local persistent dbStore or default accounts
-    const storeAccount = dbStore.accounts[cleanEmail] || DEFAULT_SYSTEM_ACCOUNTS[cleanEmail];
-
-    if (!pgAccount && !storeAccount) {
-      return res.status(401).json({ success: false, error: 'البريد الإلكتروني غير مسجل في النظام' });
-    }
-
-    // Step 3: Verify password against bcrypt hash, plain text, and salt/hash
-    let isMatch = false;
-
-    // Check PostgreSQL record
-    if (pgAccount) {
-      if (pgAccount.password === cleanPass) {
-        isMatch = true;
-      } else if (pgAccount.password && (pgAccount.password.startsWith('$2a$') || pgAccount.password.startsWith('$2b$'))) {
-        try {
-          isMatch = await bcrypt.compare(cleanPass, pgAccount.password);
-        } catch (bcErr) {
-          console.warn('[Auth Controller] Bcrypt compare error:', bcErr);
-        }
-      }
-    }
-
-    // Check in-memory store record if not already matched
-    if (!isMatch && storeAccount) {
-      if (storeAccount.pass === cleanPass || (storeAccount.password && storeAccount.password === cleanPass)) {
-        isMatch = true;
-      } else if (storeAccount.passHash && storeAccount.passHash === cleanPass) {
-        isMatch = true;
-      } else if (storeAccount.pass && (storeAccount.pass.startsWith('$2a$') || storeAccount.pass.startsWith('$2b$'))) {
-        try {
-          isMatch = await bcrypt.compare(cleanPass, storeAccount.pass);
-        } catch {}
-      } else if (storeAccount.salt && storeAccount.passHash) {
-        try {
-          const { createHash } = await import('crypto');
-          const computed = createHash('sha256').update(cleanPass + storeAccount.salt).digest('hex');
-          if (computed === storeAccount.passHash) {
-            isMatch = true;
-          }
-        } catch {}
-      }
-    }
-
-    // Check official demo accounts list (e.g., m.otaibi@gmail.com -> 1234, admin@hospital.com -> admin123)
-    if (!isMatch && DEFAULT_SYSTEM_ACCOUNTS[cleanEmail] && DEFAULT_SYSTEM_ACCOUNTS[cleanEmail].pass === cleanPass) {
-      isMatch = true;
-    }
-
+    const isMatch = await verifySecret(cleanPass, account.passwordHash);
     if (!isMatch) {
-      // Record failed attempt
       const currentRecord = loginAttemptsStore[rateLimitKey] || { attempts: 0, lockUntil: 0 };
       currentRecord.attempts += 1;
       if (currentRecord.attempts >= 10) {
@@ -698,98 +907,373 @@ async function startServer() {
       }
       loginAttemptsStore[rateLimitKey] = currentRecord;
 
-      const userRole = (pgAccount?.role || storeAccount?.role || 'user').toLowerCase();
-      const userName = pgAccount?.fullName || storeAccount?.name || cleanEmail;
-
       dbStore.auditLogs.unshift({
         id: `aud-${Date.now()}`,
         timestamp: new Date().toISOString(),
         userId: cleanEmail,
-        userName,
-        userRole,
+        userName: account.name,
+        userRole: account.role,
         action: 'LOGIN_ATTEMPT',
         targetResource: 'AUTH_GATEWAY',
         details: `محاولة تسجيل دخول فاشلة (${currentRecord.attempts}/10): كلمة المرور غير مطابقة`,
         status: 'BLOCKED_ALERT',
-        ipAddress: clientIp
+        ipAddress: clientIp,
       });
       saveDb();
 
-      return res.status(401).json({ 
-        success: false, 
-        error: `كلمة المرور غير صحيحة. المحاولة (${currentRecord.attempts} من 10).`,
-        attemptsLeft: Math.max(0, 10 - currentRecord.attempts)
+      return res.status(401).json({
+        success: false,
+        error: `البريد الإلكتروني أو كلمة المرور غير صحيحة. المحاولة (${currentRecord.attempts} من 10).`,
+        attemptsLeft: Math.max(0, 10 - currentRecord.attempts),
       });
     }
 
-    // Successful login -> Reset rate limit counter
+    // Successful password verification -> reset rate limit counter
     delete loginAttemptsStore[rateLimitKey];
 
-    // Determine unified role and name
-    const rawRole = pgAccount?.role || storeAccount?.role || 'patient';
-    const normalizedRole = rawRole.toLowerCase(); // 'admin', 'doctor', 'staff', 'patient'
-    const finalName = pgAccount?.fullName || storeAccount?.name || cleanEmail;
-
-    // Ensure account is cached in dbStore.accounts
-    if (!dbStore.accounts[cleanEmail]) {
-      dbStore.accounts[cleanEmail] = {
-        role: normalizedRole,
-        name: finalName,
-        pass: cleanPass,
-      };
-      saveDb();
-    }
-
-    // Auto-seed into PostgreSQL if missing
-    if (!pgAccount && (process.env.DATABASE_URL || process.env.SQL_HOST)) {
+    // Ensure PostgreSQL has account synchronized with bcrypt hash
+    if (!account.fromPg && (process.env.DATABASE_URL || process.env.SQL_HOST)) {
       try {
-        const hashedPassword = await bcrypt.hash(cleanPass, 10);
         await db.insert(schema.accounts).values({
           email: cleanEmail,
-          password: hashedPassword,
-          fullName: finalName,
-          role: normalizedRole.toUpperCase(),
+          password: account.passwordHash,
+          fullName: account.name,
+          role: account.role.toUpperCase(),
           isActive: true,
         }).onConflictDoNothing();
-      } catch (insErr) {
-        console.warn('[Auth Controller] Background account sync note:', insErr);
-      }
+      } catch {}
     }
+
+    const patientId = account.role === 'patient'
+      ? resolvePatientIdForAccount(cleanEmail, account.name)
+      : undefined;
+
+    // If 2FA Email OTP login is requested -> issue OTP challenge instead of immediate JWT
+    if (requireOtp) {
+      const cooldownSecs = checkOtpResendCooldown(cleanEmail, 'LOGIN_2FA');
+      if (cooldownSecs > 0) {
+        return res.status(429).json({
+          success: false,
+          error: `يرجى الانتظار ${cooldownSecs} ثانية قبل طلب رمز تحقق جديد.`,
+          cooldownSeconds: cooldownSecs,
+        });
+      }
+
+      const challenge = await createOtpChallenge({
+        email: cleanEmail,
+        purpose: 'LOGIN_2FA',
+        payload: {
+          role: account.role,
+          name: account.name,
+          patientId,
+        },
+      });
+
+      const mailResult = await sendOtpEmail({
+        to: cleanEmail,
+        otpCode: challenge.plainOtp,
+        purpose: 'LOGIN_2FA',
+        recipientName: account.name,
+      });
+
+      if (!mailResult.delivered) {
+        return res.status(503).json({
+          success: false,
+          error: mailResult.error || 'تعذر إرسال رمز التحقق الثنائي (OTP) إلى البريد الإلكتروني.',
+          code: 'OTP_EMAIL_UNCONFIGURED',
+        });
+      }
+
+      return res.json({
+        success: true,
+        otpRequired: true,
+        email: cleanEmail,
+        expiresInSeconds: 300,
+        provider: mailResult.provider,
+        ...(mailResult.provider === 'ethereal' && mailResult.previewUrl ? { previewUrl: mailResult.previewUrl } : {}),
+        message: `تم التحقق من كلمة المرور وإرسال رمز التحقق الثنائي (OTP) إلى بريدك الإلكتروني (${cleanEmail}).`,
+      });
+    }
+
+    // Standard authenticated login -> sign cryptographic HS256 JWT
+    const { token, expiresInSeconds } = signAuthToken({
+      email: cleanEmail,
+      role: account.role,
+      name: account.name,
+      patientId,
+    });
 
     dbStore.auditLogs.unshift({
       id: `aud-${Date.now()}`,
       timestamp: new Date().toISOString(),
       userId: cleanEmail,
-      userName: finalName,
-      userRole: normalizedRole,
+      userName: account.name,
+      userRole: account.role,
       action: 'LOGIN',
       targetResource: 'AUTH_GATEWAY',
-      details: `تسجيل دخول ناجح للمستخدم (${finalName}) ومزامنة بياناته`,
+      details: `تسجيل دخول آمن ومصادقة JWT موقّعة للمستخدم (${account.name})`,
       status: 'SUCCESS',
-      ipAddress: clientIp
+      ipAddress: clientIp,
     });
     saveDb();
 
     res.json({
       success: true,
+      token,
+      expiresInSeconds,
       user: {
         email: cleanEmail,
-        role: normalizedRole,
-        name: finalName,
-        token: `care-token-${cleanEmail}-${Date.now()}`,
+        role: account.role,
+        name: account.name,
+        patientId,
+        token,
       },
       version: dbStore.version,
     });
   });
 
-  // =================== UNIVERSAL REAL-TIME DATABASE SYNC ===================
-  // Returns all collections in one single roundtrip to synchronize laptop and mobile phones perfectly
-  app.get('/api/sync', (req, res) => {
+  // STEP 2 OF 2FA LOGIN: Verify OTP and issue signed JWT
+  app.post('/api/auth/login/verify-otp', async (req, res) => {
+    const validation = otpVerifySchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({
+        success: false,
+        error: validation.error.issues.map(e => e.message).join(' - '),
+      });
+    }
+
+    const cleanEmail = validation.data.email.trim().toLowerCase();
+    const otpCheck = await verifyAndConsumeOtp({
+      email: cleanEmail,
+      purpose: 'LOGIN_2FA',
+      code: validation.data.otp,
+    });
+
+    if (!otpCheck.ok) {
+      return res.status(400).json({
+        success: false,
+        error: otpCheck.error,
+        code: otpCheck.code,
+        attemptsLeft: otpCheck.attemptsLeft,
+      });
+    }
+
+    const account = await findAccountByEmail(cleanEmail);
+    if (!account) {
+      return res.status(401).json({ success: false, error: 'الحساب غير موجود.' });
+    }
+
+    const patientId = account.role === 'patient'
+      ? resolvePatientIdForAccount(cleanEmail, account.name)
+      : undefined;
+
+    const { token, expiresInSeconds } = signAuthToken({
+      email: cleanEmail,
+      role: account.role,
+      name: account.name,
+      patientId,
+    });
+
+    const clientIp = (req.headers['x-forwarded-for'] as string || req.ip || '127.0.0.1').split(',')[0].trim();
+    dbStore.auditLogs.unshift({
+      id: `aud-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      userId: cleanEmail,
+      userName: account.name,
+      userRole: account.role,
+      action: 'LOGIN_2FA_OTP_VERIFIED',
+      targetResource: 'AUTH_GATEWAY',
+      details: `تسجيل دخول موثّق بالتحقق الثنائي (Email OTP + JWT) للمستخدم (${account.name})`,
+      status: 'SUCCESS',
+      ipAddress: clientIp,
+    });
+    saveDb();
+
+    res.json({
+      success: true,
+      token,
+      expiresInSeconds,
+      user: {
+        email: cleanEmail,
+        role: account.role,
+        name: account.name,
+        patientId,
+        token,
+      },
+      version: dbStore.version,
+    });
+  });
+
+  // STEP 1 OF FORGOT PASSWORD: Request real Email OTP on server
+  app.post('/api/auth/forgot-password/request-otp', async (req, res) => {
+    const validation = forgotPasswordRequestSchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({
+        success: false,
+        error: validation.error.issues.map(e => e.message).join(' - '),
+      });
+    }
+
+    const cleanEmail = validation.data.email.trim().toLowerCase();
+    const cooldownSecs = checkOtpResendCooldown(cleanEmail, 'PASSWORD_RESET');
+    if (cooldownSecs > 0) {
+      return res.status(429).json({
+        success: false,
+        error: `يرجى الانتظار ${cooldownSecs} ثانية قبل طلب رمز استعادة جديد.`,
+        cooldownSeconds: cooldownSecs,
+      });
+    }
+
+    const account = await findAccountByEmail(cleanEmail);
+    if (!account) {
+      return res.status(404).json({
+        success: false,
+        error: 'عذراً، هذا البريد الإلكتروني غير مسجل في النظام.',
+      });
+    }
+
+    const challenge = await createOtpChallenge({
+      email: cleanEmail,
+      purpose: 'PASSWORD_RESET',
+    });
+
+    const mailResult = await sendOtpEmail({
+      to: cleanEmail,
+      otpCode: challenge.plainOtp,
+      purpose: 'PASSWORD_RESET',
+      recipientName: account.name,
+    });
+
+    if (!mailResult.delivered) {
+      return res.status(503).json({
+        success: false,
+        error: mailResult.error || 'تعذر إرسال رمز الاستعادة إلى البريد الإلكتروني حالياً.',
+        code: 'OTP_EMAIL_UNCONFIGURED',
+      });
+    }
+
+    res.json({
+      success: true,
+      email: cleanEmail,
+      expiresInSeconds: 300,
+      provider: mailResult.provider,
+      ...(mailResult.provider === 'ethereal' && mailResult.previewUrl ? { previewUrl: mailResult.previewUrl } : {}),
+      message: `تم إرسال رمز استعادة كلمة المرور (6 أرقام) إلى البريد الإلكتروني: ${cleanEmail}`,
+    });
+  });
+
+  // STEP 2 OF FORGOT PASSWORD: Verify OTP on server & persist bcrypt-hashed password to PostgreSQL
+  app.post('/api/auth/forgot-password/reset', async (req, res) => {
+    const validation = forgotPasswordResetSchema.safeParse(req.body);
+    if (!validation.success) {
+      return res.status(400).json({
+        success: false,
+        error: validation.error.issues.map(e => e.message).join(' - '),
+      });
+    }
+
+    const cleanEmail = validation.data.email.trim().toLowerCase();
+    const otpCheck = await verifyAndConsumeOtp({
+      email: cleanEmail,
+      purpose: 'PASSWORD_RESET',
+      code: validation.data.otp,
+    });
+
+    if (!otpCheck.ok) {
+      return res.status(400).json({
+        success: false,
+        error: otpCheck.error,
+        code: otpCheck.code,
+        attemptsLeft: otpCheck.attemptsLeft,
+      });
+    }
+
+    const account = await findAccountByEmail(cleanEmail);
+    if (!account) {
+      return res.status(404).json({ success: false, error: 'الحساب غير موجود.' });
+    }
+
+    const newHash = await hashSecret(validation.data.newPassword.trim());
+
+    // Update PostgreSQL accounts table
+    if (process.env.DATABASE_URL || process.env.SQL_HOST) {
+      try {
+        await db
+          .update(schema.accounts)
+          .set({ password: newHash, updatedAt: new Date() })
+          .where(eq(schema.accounts.email, cleanEmail));
+      } catch (pgErr) {
+        console.warn('[Password Reset] PostgreSQL update note:', pgErr);
+      }
+    }
+
+    // Update server store with bcrypt hash only
+    dbStore.accounts[cleanEmail] = {
+      ...(dbStore.accounts[cleanEmail] || { role: account.role, name: account.name }),
+      passHash: newHash,
+    };
+
+    // Immediately invalidate all previously issued JWTs for this account
+    invalidateUserTokens(cleanEmail);
+
+    dbStore.auditLogs.unshift({
+      id: `aud-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      userId: cleanEmail,
+      userName: account.name,
+      userRole: account.role,
+      action: 'PASSWORD_RESET_OTP',
+      targetResource: 'AUTH_GATEWAY',
+      details: `تم تغيير كلمة المرور بنجاح بعد التحقق من رمز OTP عبر الخادم وإبطال الجلسات السابقة`,
+      status: 'SUCCESS',
+      ipAddress: req.ip || '127.0.0.1',
+    });
+    saveDb();
+
+    res.json({
+      success: true,
+      message: 'تم تحديث كلمة المرور بنجاح وتشفيرها في قاعدة البيانات. يمكنك الآن تسجيل الدخول بكلمة المرور الجديدة.',
+    });
+  });
+
+  // =================== UNIVERSAL REAL-TIME DATABASE SYNC (JWT PROTECTED) ===================
+  app.get('/api/sync', requireAuth, (req, res) => {
+    const authUser = getAuthUser(req);
+
+    // Role-scoped data isolation: NEVER expose `accounts` or other patients' records
+    if (authUser.role === 'patient') {
+      const pid = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
+      const isOwnRecord = (rec: any) =>
+        rec.patientId === pid ||
+        rec.id === pid ||
+        (rec.accountEmail && rec.accountEmail.toLowerCase() === authUser.sub) ||
+        (rec.patientName && rec.patientName === authUser.name) ||
+        (rec.fullName && rec.fullName === authUser.name);
+
+      return res.json({
+        success: true,
+        version: dbStore.version,
+        lastUpdated: dbStore.lastUpdated,
+        patients: dbStore.patients.filter(isOwnRecord),
+        doctors: dbStore.doctors,
+        appointments: dbStore.appointments.filter(isOwnRecord),
+        inventory: [],
+        labResults: dbStore.labResults.filter(isOwnRecord),
+        prescriptions: dbStore.prescriptions.filter(isOwnRecord),
+        invoices: dbStore.invoices.filter(isOwnRecord),
+        shifts: [],
+        wards: dbStore.wards,
+        beds: [],
+        archivedRecords: [],
+        abnormalFlags: [],
+        auditLogs: [],
+      });
+    }
+
     res.json({
       success: true,
       version: dbStore.version,
       lastUpdated: dbStore.lastUpdated,
-      accounts: dbStore.accounts,
       patients: dbStore.patients,
       doctors: dbStore.doctors,
       appointments: dbStore.appointments,
@@ -802,20 +1286,19 @@ async function startServer() {
       beds: dbStore.beds,
       archivedRecords: dbStore.archivedRecords,
       abnormalFlags: dbStore.abnormalFlags,
-      auditLogs: dbStore.auditLogs,
+      auditLogs: authUser.role === 'admin' ? dbStore.auditLogs : dbStore.auditLogs.slice(0, 30),
     });
   });
 
-  // Fast polling endpoint: returns version and timestamp so clients poll with near-zero overhead
-  app.get('/api/sync/version', (req, res) => {
+  // Fast polling endpoint: returns version and timestamp only (no sensitive data)
+  app.get('/api/sync/version', requireAuth, (req, res) => {
     res.json({
       version: dbStore.version,
       lastUpdated: dbStore.lastUpdated,
     });
   });
 
-  // Real-Time Push Communication via Server-Sent Events (SSE) Stream
-  // Instant zero-delay push for Code Blue emergency alerts, abnormal labs, and live appointments
+  // Real-Time Push Communication via Server-Sent Events (SSE) Stream (version-only notifications, zero PII)
   app.get('/api/events', (req, res) => {
     res.setHeader('Content-Type', 'text/event-stream');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -825,9 +1308,7 @@ async function startServer() {
       (res as any).flushHeaders();
     }
 
-    // Send initial connection handshake with current DB version
     res.write(`data: ${JSON.stringify({ type: 'CONNECTED', version: dbStore.version, lastUpdated: dbStore.lastUpdated })}\n\n`);
-
     sseClients.add(res);
 
     req.on('close', () => {
@@ -835,11 +1316,56 @@ async function startServer() {
     });
   });
 
-  // Central Mutation Endpoint: applies any client change, writes to persistent file, increments version
-  app.post('/api/sync/mutate', (req, res) => {
+  // Central Mutation Endpoint: strictly authenticated via JWT + per-action RBAC
+  const ADMIN_ONLY_ACTIONS = new Set([
+    'ADD_DOCTOR',
+    'TOGGLE_DOCTOR_STATUS',
+    'DELETE_DOCTOR',
+    'DELETE_PATIENT',
+    'DELETE_INVENTORY',
+    'DELETE_BED',
+    'PROVISION_STAFF',
+    'RESET_DATABASE',
+  ]);
+  const CLINICAL_STAFF_ACTIONS = new Set([
+    'ADD_PATIENT',
+    'UPDATE_PATIENT',
+    'VERIFY_PATIENT_RECEPTION',
+    'ARCHIVE_PATIENT',
+    'RESTORE_PATIENT',
+    'ADD_BED',
+    'UPDATE_BED',
+    'ADD_INVENTORY',
+    'ADD_LAB_RESULT',
+    'DELETE_LAB_RESULT',
+    'ADD_PRESCRIPTION',
+    'UPDATE_ABNORMAL_FLAG',
+    'ADD_INVOICE',
+    'UPDATE_INVOICE_STATUS',
+  ]);
+
+  app.post('/api/sync/mutate', requireAuth, async (req, res) => {
     const { action, payload } = req.body;
+    const authUser = getAuthUser(req);
+
     if (!action) {
       return res.status(400).json({ error: 'Action is required' });
+    }
+
+    if (ADMIN_ONLY_ACTIONS.has(action) && authUser.role !== 'admin') {
+      return res.status(403).json({
+        success: false,
+        error: 'غير مصرح: هذا الإجراء مخصص لمدير النظام فقط.',
+        code: 'FORBIDDEN_MUTATION',
+      });
+    }
+
+    if (CLINICAL_STAFF_ACTIONS.has(action) && authUser.role === 'patient') {
+      return res.status(403).json({
+        success: false,
+        error: 'غير مصرح: لا يملك حساب المريض صلاحية تنفيذ هذا الإجراء الإداري/السريري.',
+        code: 'FORBIDDEN_MUTATION',
+      });
     }
 
     switch (action) {
@@ -868,21 +1394,74 @@ async function startServer() {
         dbStore.doctors = dbStore.doctors.filter(d => d.id !== payload.id);
         break;
 
-      // Appointments
-      case 'ADD_APPOINTMENT':
-        dbStore.appointments.unshift(payload);
+      // Appointments (enforce patient ownership for patient role)
+      case 'ADD_APPOINTMENT': {
+        if (authUser.role === 'patient') {
+          const ownPid = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
+          dbStore.appointments.unshift({
+            ...payload,
+            patientId: ownPid,
+            patientName: authUser.name,
+          });
+        } else {
+          dbStore.appointments.unshift(payload);
+        }
         break;
-      case 'UPDATE_APPOINTMENT_STATUS':
+      }
+      case 'UPDATE_APPOINTMENT_STATUS': {
+        if (authUser.role === 'patient') {
+          const ownPid = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
+          const targetApt = dbStore.appointments.find(a => a.id === payload?.id);
+          if (!targetApt || (targetApt.patientId !== ownPid && targetApt.patientName !== authUser.name)) {
+            return res.status(403).json({
+              success: false,
+              error: 'غير مصرح: لا يمكنك تعديل موعد لا يخص حسابك.',
+              code: 'IDOR_ACCESS_BLOCKED',
+            });
+          }
+          if (payload?.status !== 'ملغى' && payload?.status !== 'ملغي') {
+            return res.status(403).json({
+              success: false,
+              error: 'غير مصرح: يحق للمريض إلغاء موعده فقط.',
+              code: 'PATIENT_LIMITED_ACTION',
+            });
+          }
+        }
         dbStore.appointments = dbStore.appointments.map(a => a.id === payload.id ? { ...a, status: payload.status } : a);
         break;
-      case 'RESCHEDULE_APPOINTMENT':
-        dbStore.appointments = dbStore.appointments.map(a => 
+      }
+      case 'RESCHEDULE_APPOINTMENT': {
+        if (authUser.role === 'patient') {
+          const ownPid = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
+          const targetApt = dbStore.appointments.find(a => a.id === payload?.id);
+          if (!targetApt || (targetApt.patientId !== ownPid && targetApt.patientName !== authUser.name)) {
+            return res.status(403).json({
+              success: false,
+              error: 'غير مصرح: لا يمكنك إعادة جدولة موعد لمريض آخر.',
+              code: 'IDOR_ACCESS_BLOCKED',
+            });
+          }
+        }
+        dbStore.appointments = dbStore.appointments.map(a =>
           a.id === payload.id ? { ...a, date: payload.date, time: payload.time, status: 'مؤكد' } : a
         );
         break;
-      case 'DELETE_APPOINTMENT':
+      }
+      case 'DELETE_APPOINTMENT': {
+        if (authUser.role === 'patient') {
+          const ownPid = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
+          const targetApt = dbStore.appointments.find(a => a.id === payload?.id);
+          if (!targetApt || (targetApt.patientId !== ownPid && targetApt.patientName !== authUser.name)) {
+            return res.status(403).json({
+              success: false,
+              error: 'غير مصرح: لا يمكنك حذف موعد لمريض آخر.',
+              code: 'IDOR_ACCESS_BLOCKED',
+            });
+          }
+        }
         dbStore.appointments = dbStore.appointments.filter(a => a.id !== payload.id);
         break;
+      }
 
       // Inventory
       case 'ADD_INVENTORY':
@@ -975,17 +1554,31 @@ async function startServer() {
         });
         break;
 
-      // Admin Provisioning of Staff / Doctor Accounts
+      // Admin Provisioning of Staff / Doctor Accounts (bcrypt hashed + persisted to PostgreSQL)
       case 'PROVISION_STAFF':
-        if (payload.account && payload.account.email) {
+        if (payload.account && payload.account.email && payload.account.pass) {
           const cleanEmail = payload.account.email.toLowerCase().trim();
+          const hashed = await hashSecret(String(payload.account.pass));
+          const targetRole: SystemRole = payload.account.role === 'staff' ? 'staff' : 'doctor';
           dbStore.accounts[cleanEmail] = {
-            role: payload.account.role || 'doctor',
+            role: targetRole,
             name: payload.account.name,
-            pass: payload.account.pass || 'doctor123',
+            passHash: hashed,
             registeredAt: new Date().toISOString(),
             provisionedByAdmin: true,
+            isEmailVerified: true,
           };
+          if (process.env.DATABASE_URL || process.env.SQL_HOST) {
+            try {
+              await db.insert(schema.accounts).values({
+                email: cleanEmail,
+                password: hashed,
+                fullName: payload.account.name,
+                role: targetRole.toUpperCase(),
+                isActive: true,
+              }).onConflictDoNothing();
+            } catch {}
+          }
         }
         if (payload.doctor) {
           dbStore.doctors.unshift(payload.doctor);
@@ -1036,26 +1629,33 @@ async function startServer() {
     });
   });
 
-  // =================== REST PATIENTS ===================
-  app.get('/api/patients', async (req, res) => {
-    const role = getRequestRole(req);
-    const patientId = getRequestPatientId(req);
+  // =================== REST PATIENTS (JWT PROTECTED) ===================
+  app.get('/api/patients', requireAuth, async (req, res) => {
+    const authUser = getAuthUser(req);
+    const role = authUser.role;
+    const patientId = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
 
     if (role === 'patient') {
-      const myRecord = dbStore.patients.filter(p => p.id === patientId || p.fullName?.includes('محمد'));
-      return res.json(myRecord.length > 0 ? myRecord : [dbStore.patients[0]]);
+      const myRecord = dbStore.patients.filter(
+        p => p.id === patientId || p.accountEmail?.toLowerCase() === authUser.sub || p.fullName === authUser.name
+      );
+      return res.json(myRecord);
     }
 
     res.json(dbStore.patients);
   });
 
-  app.get('/api/patients/:id', async (req, res) => {
+  app.get('/api/patients/:id', requireAuth, async (req, res) => {
     const { id } = req.params;
-    const role = getRequestRole(req);
-    const authPatientId = getRequestPatientId(req);
+    const authUser = getAuthUser(req);
+    const role = authUser.role;
+    const authPatientId = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
 
     if (role === 'patient') {
-      const isAuthorized = id === authPatientId || id === 'pat-1';
+      const target = dbStore.patients.find(p => p.id === id);
+      const isAuthorized =
+        id === authPatientId ||
+        (target && target.accountEmail?.toLowerCase() === authUser.sub);
       if (!isAuthorized) {
         dbStore.auditLogs.unshift({
           id: `sec-${Date.now()}`,
@@ -1216,9 +1816,10 @@ async function startServer() {
     });
   });
 
-  // =================== REST DOCTORS & STAFF (ADMIN ONLY) ===================
-  app.get('/api/doctors', async (req, res) => {
-    res.json(dbStore.doctors);
+  // =================== REST DOCTORS & STAFF (JWT PROTECTED) ===================
+  app.get('/api/doctors', requireAuth, async (req, res) => {
+    const safeDoctors = dbStore.doctors.map(({ password: _p, ...doc }: any) => doc);
+    res.json(safeDoctors);
   });
 
   // POST /api/doctors - Strictly Protected for Admin Only
@@ -1252,21 +1853,36 @@ async function startServer() {
       ...req.body,
     };
 
-    // If Admin supplied email and password, provision their system login account
+    // If Admin supplied email and password, provision their system login account with bcrypt hash
     if (newDoc.email && password) {
+      const hashedDocPass = await hashSecret(String(password));
       dbStore.accounts[newDoc.email] = {
         role: 'doctor',
         name: newDoc.name,
-        pass: String(password),
+        passHash: hashedDocPass,
         registeredAt: new Date().toISOString(),
         provisionedByAdmin: true,
+        isEmailVerified: true,
       };
+
+      if (process.env.DATABASE_URL || process.env.SQL_HOST) {
+        try {
+          await db.insert(schema.accounts).values({
+            email: newDoc.email,
+            password: hashedDocPass,
+            fullName: newDoc.name,
+            role: 'DOCTOR',
+            phone: newDoc.phone || '',
+            isActive: true,
+          }).onConflictDoNothing();
+        } catch {}
+      }
 
       dbStore.auditLogs.unshift({
         id: `aud-${Date.now()}`,
         timestamp: new Date().toISOString(),
-        userId: 'admin',
-        userName: 'إدارة المشفى',
+        userId: req.authUser?.sub || 'admin',
+        userName: req.authUser?.name || 'إدارة المشفى',
         userRole: 'admin',
         action: 'DOCTOR_ACCOUNT_PROVISIONED',
         targetResource: `STAFF_GATEWAY:${newDoc.email}`,
@@ -1288,9 +1904,11 @@ async function startServer() {
     };
     dbStore.shifts.unshift(newShift);
 
-    dbStore.doctors.unshift(newDoc);
+    // Strip plaintext password from stored doctor profile before saving
+    const { password: _removedPassword, ...safeDoc } = newDoc as any;
+    dbStore.doctors.unshift(safeDoc);
     saveDb();
-    res.status(201).json(newDoc);
+    res.status(201).json(safeDoc);
   });
 
   // POST /api/staff - Strictly Protected for Admin Only
@@ -1301,27 +1919,43 @@ async function startServer() {
     }
 
     const cleanEmail = String(email).trim().toLowerCase();
-    if (dbStore.accounts[cleanEmail]) {
+    const existing = await findAccountByEmail(cleanEmail);
+    if (existing) {
       return res.status(400).json({ error: 'البريد الإلكتروني مسجل مسبقاً لمستخدم آخر' });
     }
 
     const targetRole: SystemRole = (role === 'doctor' || role === 'staff') ? role : 'staff';
+    const hashedStaffPass = await hashSecret(String(password));
 
     dbStore.accounts[cleanEmail] = {
       role: targetRole,
       name: String(name).trim(),
-      pass: String(password),
+      passHash: hashedStaffPass,
       registeredAt: new Date().toISOString(),
       department: department || 'الاستقبال والقبول',
       phone: phone || '',
       provisionedByAdmin: true,
+      isEmailVerified: true,
     };
+
+    if (process.env.DATABASE_URL || process.env.SQL_HOST) {
+      try {
+        await db.insert(schema.accounts).values({
+          email: cleanEmail,
+          password: hashedStaffPass,
+          fullName: String(name).trim(),
+          role: targetRole.toUpperCase(),
+          phone: phone || '',
+          isActive: true,
+        }).onConflictDoNothing();
+      } catch {}
+    }
 
     dbStore.auditLogs.unshift({
       id: `aud-${Date.now()}`,
       timestamp: new Date().toISOString(),
-      userId: 'admin',
-      userName: 'إدارة المشفى',
+      userId: req.authUser?.sub || 'admin',
+      userName: req.authUser?.name || 'إدارة المشفى',
       userRole: 'admin',
       action: 'STAFF_ACCOUNT_PROVISIONED',
       targetResource: `STAFF_GATEWAY:${cleanEmail}`,
@@ -1346,21 +1980,23 @@ async function startServer() {
     res.json({ success: true, message: 'تم حذف الطبيب بنجاح' });
   });
 
-  // =================== REST APPOINTMENTS ===================
-  app.get('/api/appointments', async (req, res) => {
-    const role = getRequestRole(req);
-    const patientId = getRequestPatientId(req);
+  // =================== REST APPOINTMENTS (JWT PROTECTED) ===================
+  app.get('/api/appointments', requireAuth, async (req, res) => {
+    const authUser = getAuthUser(req);
+    const role = authUser.role;
+    const patientId = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
 
     if (role === 'patient') {
-      const patientAppointments = dbStore.appointments.filter(a => a.patientId === patientId || a.patientName?.includes('محمد'));
+      const patientAppointments = dbStore.appointments.filter(
+        a => a.patientId === patientId || a.patientName === authUser.name
+      );
       return res.json(patientAppointments);
     }
 
     res.json(dbStore.appointments);
   });
 
-  app.post('/api/appointments', async (req, res) => {
-    // 1. Zod DTO Validation
+  app.post('/api/appointments', requireAuth, async (req, res) => {
     const validation = appointmentSchema.safeParse(req.body);
     if (!validation.success) {
       const errorMsg = validation.error.issues.map(e => e.message).join(' - ');
@@ -1368,8 +2004,9 @@ async function startServer() {
     }
 
     const validatedData = validation.data;
-    const role = getRequestRole(req);
-    const patientId = getRequestPatientId(req);
+    const authUser = getAuthUser(req);
+    const role = authUser.role;
+    const patientId = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
 
     // Concurrency / Overlap Race Condition Check
     const targetDoctor = validatedData.doctorName || req.body.doctorId;
@@ -1407,12 +2044,12 @@ async function startServer() {
     }
 
     const newApt = {
+      ...req.body,
       id: `apt-${Date.now()}`,
-      patientId: role === 'patient' ? patientId : (req.body.patientId || 'pat-1'),
-      patientName: role === 'patient' ? 'محمد عبد الله العتيبي' : (req.body.patientName || 'مريض جديد'),
       status: 'مؤكد',
       fee: req.body.fee || 25000,
-      ...req.body,
+      patientId: role === 'patient' ? patientId : (req.body.patientId || 'pat-1'),
+      patientName: role === 'patient' ? authUser.name : (req.body.patientName || 'مريض جديد'),
     };
 
     dbStore.appointments.unshift(newApt);
@@ -1420,21 +2057,31 @@ async function startServer() {
     res.status(201).json(newApt);
   });
 
-  app.put('/api/appointments/:id/status', async (req, res) => {
+  app.put('/api/appointments/:id/status', requireAuth, async (req, res) => {
     const { id } = req.params;
     const { status } = req.body;
-    const role = getRequestRole(req);
+    const authUser = getAuthUser(req);
+    const role = authUser.role;
 
     const apt = dbStore.appointments.find(a => a.id === id);
     if (!apt) {
       return res.status(404).json({ error: 'الموعد غير موجود' });
     }
 
-    if (role === 'patient' && status !== 'ملغى' && status !== 'ملغي') {
-      return res.status(403).json({
-        error: 'غير مصرح: يحق للمريض إلغاء موعده فقط.',
-        code: 'PATIENT_LIMITED_ACTION'
-      });
+    if (role === 'patient') {
+      const ownPid = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
+      if (apt.patientId !== ownPid && apt.patientName !== authUser.name) {
+        return res.status(403).json({
+          error: 'غير مصرح: لا يمكنك تعديل موعد لمريض آخر.',
+          code: 'IDOR_ACCESS_BLOCKED',
+        });
+      }
+      if (status !== 'ملغى' && status !== 'ملغي') {
+        return res.status(403).json({
+          error: 'غير مصرح: يحق للمريض إلغاء موعده فقط.',
+          code: 'PATIENT_LIMITED_ACTION',
+        });
+      }
     }
 
     apt.status = status;
@@ -1472,12 +2119,13 @@ async function startServer() {
   });
 
   // =================== REST LAB RESULTS ===================
-  app.get('/api/lab-results', (req, res) => {
-    const role = getRequestRole(req);
-    const patientId = getRequestPatientId(req);
+  app.get('/api/lab-results', requireAuth, (req, res) => {
+    const authUser = getAuthUser(req);
+    const role = authUser.role;
+    const patientId = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
 
     if (role === 'patient') {
-      const myLabs = dbStore.labResults.filter(l => l.patientId === patientId || l.patientName?.includes('محمد'));
+      const myLabs = dbStore.labResults.filter(l => l.patientId === patientId || l.patientName === authUser.name);
       return res.json(myLabs);
     }
     res.json(dbStore.labResults);
@@ -1495,12 +2143,13 @@ async function startServer() {
   });
 
   // =================== REST PRESCRIPTIONS ===================
-  app.get('/api/prescriptions', (req, res) => {
-    const role = getRequestRole(req);
-    const patientId = getRequestPatientId(req);
+  app.get('/api/prescriptions', requireAuth, (req, res) => {
+    const authUser = getAuthUser(req);
+    const role = authUser.role;
+    const patientId = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
 
     if (role === 'patient') {
-      const myRx = dbStore.prescriptions.filter(p => p.patientId === patientId || p.patientName?.includes('محمد'));
+      const myRx = dbStore.prescriptions.filter(p => p.patientId === patientId || p.patientName === authUser.name);
       return res.json(myRx);
     }
     res.json(dbStore.prescriptions);
@@ -1518,12 +2167,13 @@ async function startServer() {
   });
 
   // =================== REST INVOICES ===================
-  app.get('/api/invoices', (req, res) => {
-    const role = getRequestRole(req);
-    const patientId = getRequestPatientId(req);
+  app.get('/api/invoices', requireAuth, (req, res) => {
+    const authUser = getAuthUser(req);
+    const role = authUser.role;
+    const patientId = authUser.patientId || resolvePatientIdForAccount(authUser.sub, authUser.name);
 
     if (role === 'patient') {
-      const myInvoices = dbStore.invoices.filter(i => i.patientId === patientId || i.patientName?.includes('محمد'));
+      const myInvoices = dbStore.invoices.filter(i => i.patientId === patientId || i.patientName === authUser.name);
       return res.json({
         role: 'patient',
         viewType: 'personal_billing',

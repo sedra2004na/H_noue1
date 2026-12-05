@@ -1,3 +1,4 @@
+import { Pool } from 'pg';
 import { db, pool } from './index.ts';
 import * as schema from './schema.ts';
 import { eq } from 'drizzle-orm';
@@ -64,12 +65,68 @@ export const DEFAULT_ACCOUNTS_SEED_LIST = [
  * This guarantees that new cloud instances (Render, Supabase, Neon) function immediately
  * without requiring manual migration commands.
  */
+const REQUIRED_TABLES = [
+  'accounts',
+  'patients',
+  'doctors',
+  'appointments',
+  'audit_logs',
+  'beds',
+  'invoices',
+  'prescriptions',
+  'lab_requests',
+  'inventory',
+  'notifications',
+  'otp_codes',
+];
+
+let schemaVerified = false;
+
 export async function ensureDatabaseTablesExist() {
+  if (schemaVerified) return;
   if (!process.env.SQL_HOST && !process.env.DATABASE_URL) {
     return;
   }
+
+  let ddlPool: Pool | null = null;
   try {
-    const client = await pool.connect();
+    // 1. First check if all required tables already exist using read-only metadata query
+    const checkClient = await pool.connect();
+    try {
+      const existingRes = await checkClient.query(
+        `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_name = ANY($1::text[])`,
+        [REQUIRED_TABLES]
+      );
+      const existingSet = new Set<string>(existingRes.rows.map((r: any) => r.table_name));
+      const missingTables = REQUIRED_TABLES.filter((t) => !existingSet.has(t));
+      if (missingTables.length === 0) {
+        schemaVerified = true;
+        console.log('[Database Schema] Verified all PostgreSQL tables exist.');
+        return;
+      }
+    } finally {
+      checkClient.release();
+    }
+
+    // 2. If tables are missing and admin credentials exist (e.g. Cloud SQL), use admin pool for DDL
+    const useAdminPool = Boolean(
+      !process.env.DATABASE_URL &&
+        process.env.SQL_HOST &&
+        process.env.SQL_ADMIN_USER &&
+        process.env.SQL_ADMIN_PASSWORD
+    );
+    const activePool = useAdminPool
+      ? (ddlPool = new Pool({
+          host: process.env.SQL_HOST,
+          user: process.env.SQL_ADMIN_USER,
+          password: process.env.SQL_ADMIN_PASSWORD,
+          database: process.env.SQL_DB_NAME,
+          max: 2,
+          connectionTimeoutMillis: 4000,
+        }))
+      : pool;
+
+    const client = await activePool.connect();
     try {
       await client.query(`
         CREATE TABLE IF NOT EXISTS accounts (
@@ -276,13 +333,37 @@ export async function ensureDatabaseTablesExist() {
           created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
           updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
+
+        CREATE TABLE IF NOT EXISTS otp_codes (
+          id TEXT PRIMARY KEY,
+          email TEXT NOT NULL,
+          purpose TEXT NOT NULL,
+          code_hash TEXT NOT NULL,
+          payload_json JSONB,
+          attempts INTEGER NOT NULL DEFAULT 0,
+          max_attempts INTEGER NOT NULL DEFAULT 5,
+          expires_at TIMESTAMP NOT NULL,
+          used_at TIMESTAMP,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_otp_codes_email_purpose ON otp_codes (email, purpose);
       `);
+      schemaVerified = true;
       console.log('[Database Schema] Verified/Created all PostgreSQL tables successfully.');
     } finally {
       client.release();
     }
-  } catch (err) {
-    console.warn('[Database Schema] DDL table creation note (safe fallback):', err);
+  } catch (err: any) {
+    if (err?.code === '42501') {
+      console.log('[Database Schema] Managed schema detected (DDL skipped for non-owner role).');
+    } else {
+      console.warn('[Database Schema] DDL table creation note (safe fallback):', err?.message || err);
+    }
+  } finally {
+    if (ddlPool) {
+      await ddlPool.end().catch(() => {});
+    }
   }
 }
 

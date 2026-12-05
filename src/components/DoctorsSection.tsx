@@ -66,24 +66,6 @@ export const DoctorsSection: React.FC<DoctorsSectionProps> = ({
 
     const formattedName = newDocData.name.startsWith('د.') ? newDocData.name : `د. ${newDocData.name}`;
 
-    // If an email and password were provided, automatically register the doctor account
-    if (newDocData.email && newDocData.password) {
-      try {
-        const saved = localStorage.getItem('syrian_hosp_accounts');
-        const accounts = saved ? JSON.parse(saved) : {};
-        const cleanEmail = newDocData.email.trim().toLowerCase();
-        accounts[cleanEmail] = {
-          role: 'doctor',
-          name: formattedName,
-          pass: newDocData.password.trim(),
-          registeredAt: new Date().toISOString(),
-        };
-        localStorage.setItem('syrian_hosp_accounts', JSON.stringify(accounts));
-      } catch (err) {
-        console.error('Failed to create doctor login account', err);
-      }
-    }
-
     if (onAddDoctor) {
       onAddDoctor({
         name: formattedName,
@@ -96,7 +78,9 @@ export const DoctorsSection: React.FC<DoctorsSectionProps> = ({
         shift: newDocData.shift,
         status: 'active',
         rating: 5.0,
-      });
+        ...(newDocData.email ? { email: newDocData.email.trim().toLowerCase() } : {}),
+        ...(newDocData.email && newDocData.password ? { password: newDocData.password.trim() } : {}),
+      } as any);
     }
 
     setShowAddModal(false);

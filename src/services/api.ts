@@ -4,51 +4,60 @@ import { UserRole } from '../types';
 // Set API Backend Base URL (defaults to Express server /api routes)
 const API_BASE_URL = (typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_API_BASE_URL) || '/api';
 
+// In-memory JWT store (never persisted to localStorage or sessionStorage)
+let inMemoryAuthToken: string | null = null;
+let onUnauthorizedCallback: (() => void) | null = null;
+
+export const setAuthToken = (token: string | null) => {
+  inMemoryAuthToken = token;
+};
+
+export const getAuthToken = (): string | null => inMemoryAuthToken;
+
+export const clearAuthToken = () => {
+  inMemoryAuthToken = null;
+};
+
+export const setOnUnauthorizedCallback = (cb: (() => void) | null) => {
+  onUnauthorizedCallback = cb;
+};
+
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
   headers: {
     'Content-Type': 'application/json',
     'Accept': 'application/json',
   },
-  timeout: 15000,
+  timeout: 20000,
 });
 
-// Request Interceptor: Attach Active User Role and Patient ID for Server-Side RBAC Enforcement
+// Request Interceptor: Attach server-verified Bearer JWT only (never spoofable role headers)
 apiClient.interceptors.request.use(
   (config) => {
-    let currentRole = 'patient';
-    let currentPatientId = 'pat-1';
-    try {
-      const stored = localStorage.getItem('syrian_hosp_userRole');
-      if (stored) {
-        currentRole = JSON.parse(stored);
-      }
-      const storedPatientId = localStorage.getItem('syrian_hosp_patientId');
-      if (storedPatientId) {
-        currentPatientId = storedPatientId;
-      }
-    } catch {
-      currentRole = 'patient';
-    }
-
-    config.headers['x-user-role'] = currentRole;
-    config.headers['x-patient-id'] = currentPatientId;
-
-    const token = localStorage.getItem('care_hospital_token');
-    if (token) {
-      config.headers.Authorization = `Bearer ${token}`;
+    if (inMemoryAuthToken) {
+      config.headers.Authorization = `Bearer ${inMemoryAuthToken}`;
     }
     return config;
   },
   (error) => Promise.reject(error)
 );
 
-// Response Interceptor
+// Response Interceptor: Handle expired/revoked JWTs cleanly
 apiClient.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response && error.response.status === 401) {
-      localStorage.removeItem('care_hospital_token');
+    const requestUrl: string = error?.config?.url || '';
+    const isAuthEndpoint =
+      requestUrl.includes('/auth/login') ||
+      requestUrl.includes('/auth/register') ||
+      requestUrl.includes('/auth/forgot-password') ||
+      requestUrl.includes('/auth/status');
+
+    if (error.response && error.response.status === 401 && !isAuthEndpoint && inMemoryAuthToken) {
+      clearAuthToken();
+      if (onUnauthorizedCallback) {
+        onUnauthorizedCallback();
+      }
     }
     return Promise.reject(error);
   }
@@ -71,12 +80,41 @@ export interface SyncDataResponse {
   archivedRecords: any[];
   abnormalFlags: any[];
   auditLogs: any[];
-  accounts: Record<string, { role: UserRole; name: string; pass?: string; salt?: string; passHash?: string }>;
 }
 
-// High-level API Methods for Care Hospital System
+export interface AuthStatusResponse {
+  success: boolean;
+  authMethod: string;
+  otpEmailConfigured: boolean;
+  otpEmailProvider: string;
+}
+
+export interface AuthSuccessResponse {
+  success: boolean;
+  token?: string;
+  expiresInSeconds?: number;
+  otpRequired?: boolean;
+  email?: string;
+  provider?: string;
+  previewUrl?: string;
+  message?: string;
+  error?: string;
+  code?: string;
+  attemptsLeft?: number;
+  cooldownSeconds?: number;
+  user?: {
+    email: string;
+    role: UserRole;
+    name: string;
+    patientId?: string;
+    token?: string;
+  };
+  version?: number;
+}
+
+// High-level API Methods for Al-Rahma Hospital System
 export const hospitalApi = {
-  // 1. Universal Real-Time Database Synchronization across Mobile and Laptop
+  // 1. Universal Real-Time Database Synchronization (JWT protected)
   getSyncData: async (): Promise<SyncDataResponse> => {
     const res = await apiClient.get<SyncDataResponse>('/sync');
     return res.data;
@@ -92,29 +130,82 @@ export const hospitalApi = {
     return res.data;
   },
 
-  // 2. Authentication & Multi-Device Accounts
-  getAccounts: async () => {
-    const res = await apiClient.get('/auth/accounts');
+  // 2. Cryptographic JWT + Real Server-Side Email OTP Authentication
+  getAuthStatus: async (): Promise<AuthStatusResponse> => {
+    const res = await apiClient.get<AuthStatusResponse>('/auth/status');
     return res.data;
   },
 
-  login: async (credentials: { email: string; pass: string }) => {
-    const res = await apiClient.post('/auth/login', {
+  getMe: async () => {
+    const res = await apiClient.get('/auth/me');
+    return res.data;
+  },
+
+  logout: async () => {
+    const res = await apiClient.post('/auth/logout');
+    return res.data;
+  },
+
+  login: async (credentials: { email: string; pass: string; requireOtp?: boolean }): Promise<AuthSuccessResponse> => {
+    const res = await apiClient.post<AuthSuccessResponse>('/auth/login', {
       email: credentials.email.trim().toLowerCase(),
       pass: credentials.pass.trim(),
       password: credentials.pass.trim(),
+      requireOtp: Boolean(credentials.requireOtp),
     });
     return res.data;
   },
 
-  register: async (accountData: { email: string; pass: string; fullName: string; role?: UserRole; phone?: string; nationalId?: string; salt?: string; passHash?: string }) => {
-    const res = await apiClient.post('/auth/register', {
-      ...accountData,
+  verifyLoginOtp: async (payload: { email: string; otp: string }): Promise<AuthSuccessResponse> => {
+    const res = await apiClient.post<AuthSuccessResponse>('/auth/login/verify-otp', {
+      email: payload.email.trim().toLowerCase(),
+      otp: payload.otp.trim(),
+    });
+    return res.data;
+  },
+
+  requestRegisterOtp: async (accountData: {
+    email: string;
+    pass: string;
+    fullName: string;
+    phone?: string;
+    nationalId?: string;
+  }): Promise<AuthSuccessResponse> => {
+    const res = await apiClient.post<AuthSuccessResponse>('/auth/register/request-otp', {
       email: accountData.email.trim().toLowerCase(),
       pass: accountData.pass.trim(),
       password: accountData.pass.trim(),
       fullName: accountData.fullName.trim(),
-      role: 'patient',
+      phone: accountData.phone?.trim() || '',
+      nationalId: accountData.nationalId?.trim() || '',
+    });
+    return res.data;
+  },
+
+  verifyRegisterOtp: async (payload: { email: string; otp: string }): Promise<AuthSuccessResponse> => {
+    const res = await apiClient.post<AuthSuccessResponse>('/auth/register/verify-otp', {
+      email: payload.email.trim().toLowerCase(),
+      otp: payload.otp.trim(),
+    });
+    return res.data;
+  },
+
+  requestPasswordResetOtp: async (email: string): Promise<AuthSuccessResponse> => {
+    const res = await apiClient.post<AuthSuccessResponse>('/auth/forgot-password/request-otp', {
+      email: email.trim().toLowerCase(),
+    });
+    return res.data;
+  },
+
+  confirmPasswordReset: async (payload: {
+    email: string;
+    otp: string;
+    newPassword: string;
+  }): Promise<AuthSuccessResponse> => {
+    const res = await apiClient.post<AuthSuccessResponse>('/auth/forgot-password/reset', {
+      email: payload.email.trim().toLowerCase(),
+      otp: payload.otp.trim(),
+      newPassword: payload.newPassword.trim(),
     });
     return res.data;
   },
@@ -125,7 +216,7 @@ export const hospitalApi = {
     return res.data;
   },
 
-  // 4. REST Domain Endpoints
+  // 4. REST Domain Endpoints (all protected by server-verified JWT)
   getPatients: (search?: string) => apiClient.get('/patients', { params: { search } }),
   getPatientById: (id: string) => apiClient.get(`/patients/${id}`),
   createPatient: (data: any) => apiClient.post('/patients', data),

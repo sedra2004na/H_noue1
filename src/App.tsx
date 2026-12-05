@@ -34,7 +34,7 @@ import { DatabaseManagerModal } from './components/DatabaseManagerModal';
 import { QuickCommandPalette } from './components/QuickCommandPalette';
 import { formatArabicTime } from './utils/arabicFormatters';
 import { recordAuditLog } from './utils/security';
-import { hospitalApi } from './services/api';
+import { hospitalApi, setAuthToken, clearAuthToken, setOnUnauthorizedCallback } from './services/api';
 
 function getStoredData<T>(key: string, defaultValue: T): T {
   try {
@@ -49,20 +49,29 @@ function getStoredData<T>(key: string, defaultValue: T): T {
 }
 
 export function App() {
-  // Navigation, Authentication & Role State with LocalStorage
-  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(() => getStoredData('syrian_hosp_isLoggedIn', false));
-  const [activeTab, setActiveTab] = useState<string>(() => getStoredData('syrian_hosp_activeTab', 'dashboard'));
-  const [userRole, setUserRole] = useState<UserRole>(() => getStoredData('syrian_hosp_userRole', 'admin'));
+  // Authentication & Role State (JWT lives strictly in memory; reload requires fresh verified session)
+  const [isLoggedIn, setIsLoggedIn] = useState<boolean>(false);
+  const [activeTab, setActiveTab] = useState<string>('dashboard');
+  const [userRole, setUserRole] = useState<UserRole>('patient');
   const [searchQuery, setSearchQuery] = useState('');
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
-  const [sessionTimeoutAlert, setSessionTimeoutAlert] = useState<boolean>(() => {
-    return localStorage.getItem('syrian_hosp_session_timeout') === 'true';
-  });
 
-  // Keep login status synced with localStorage
+  // Purge legacy insecure localStorage auth keys & wire 401 unauthorized handler
   useEffect(() => {
-    localStorage.setItem('syrian_hosp_isLoggedIn', JSON.stringify(isLoggedIn));
-  }, [isLoggedIn]);
+    try {
+      localStorage.removeItem('care_hospital_token');
+      localStorage.removeItem('syrian_hosp_accounts');
+      localStorage.removeItem('syrian_hosp_isLoggedIn');
+      localStorage.removeItem('syrian_hosp_session_timeout');
+    } catch {
+      // ignore storage errors
+    }
+
+    setOnUnauthorizedCallback(() => {
+      setIsLoggedIn(false);
+    });
+    return () => setOnUnauthorizedCallback(null);
+  }, []);
 
   // 15-Minute Inactivity Session Timeout (Clinical & Security HIPAA/ISO-27001 standard)
   useEffect(() => {
@@ -91,8 +100,8 @@ export function App() {
           details: 'قفل وإنهاء الجلسة تلقائياً بعد 15 دقيقة من انعدام النشاط لحماية بيانات المرضى والامتثال للخصوصية',
           status: 'SUCCESS',
         });
-        localStorage.setItem('syrian_hosp_session_timeout', 'true');
-        setSessionTimeoutAlert(true);
+        hospitalApi.logout().catch(() => {});
+        clearAuthToken();
         setIsLoggedIn(false);
       }
     }, 15000); // Check every 15 seconds
@@ -310,10 +319,11 @@ export function App() {
   };
 
   useEffect(() => {
+    if (!isLoggedIn) return;
+
     fetchLatestFromServer(false);
 
     // 1. Real-Time Push Communication via Server-Sent Events (SSE) Stream
-    // Sub-second push for Code Blue emergency alerts, abnormal lab results & live appointments
     let eventSource: EventSource | null = null;
     try {
       eventSource = new EventSource('/api/events');
@@ -353,7 +363,7 @@ export function App() {
       clearInterval(interval);
       window.removeEventListener('focus', handleFocus);
     };
-  }, []);
+  }, [isLoggedIn]);
 
   // Handlers for Bed Management
   const handleUpdateBed = (bedId: string, updates: Partial<Bed>) => {
@@ -523,11 +533,12 @@ export function App() {
     showToast(`تم حذف ملف المريض (${target?.fullName || id}) بنجاح`, 'warning');
   };
 
-  // Handlers for Doctors & Status
+  // Handlers for Doctors & Status (strips password from client state; hashes on server)
   const handleAddDoctor = (doctorData: any) => {
+    const { password: doctorPassword, ...safeDoctorFields } = doctorData || {};
     const newDoc = {
       id: 'doc-' + (doctors.length + 1) + '-' + Math.floor(Math.random() * 1000),
-      ...doctorData,
+      ...safeDoctorFields,
     };
     setDoctors([newDoc, ...doctors]);
 
@@ -543,7 +554,22 @@ export function App() {
     };
     setShifts([newShift, ...shifts]);
 
-    hospitalApi.syncMutate('ADD_DOCTOR', { doctor: newDoc, shift: newShift }).catch(e => console.warn(e));
+    if (safeDoctorFields.email && doctorPassword) {
+      hospitalApi
+        .syncMutate('PROVISION_STAFF', {
+          account: {
+            email: safeDoctorFields.email,
+            pass: doctorPassword,
+            name: newDoc.name,
+            role: 'doctor',
+          },
+          doctor: newDoc,
+          shift: newShift,
+        })
+        .catch(e => console.warn(e));
+    } else {
+      hospitalApi.syncMutate('ADD_DOCTOR', { doctor: newDoc, shift: newShift }).catch(e => console.warn(e));
+    }
     showToast(`تم انضمام الطبيب (${newDoc.name}) للكادر الطبي بنجاح`, 'success');
   };
 
@@ -717,15 +743,13 @@ export function App() {
   if (!isLoggedIn) {
     return (
       <LandingAndAuthScreen
-        sessionTimedOut={sessionTimeoutAlert}
-        onLogin={(role, userName) => {
-          setUserRole(role);
+        onLogin={(session) => {
+          setAuthToken(session.token);
+          setUserRole(session.role);
           setIsLoggedIn(true);
-          setSessionTimeoutAlert(false);
-          localStorage.removeItem('syrian_hosp_session_timeout');
-          setActiveTab(role === 'doctor' ? 'doctor_portal' : 'dashboard');
-          if (userName) {
-            localStorage.setItem('syrian_hosp_userName', JSON.stringify(userName));
+          setActiveTab(session.role === 'doctor' ? 'doctor_portal' : 'dashboard');
+          if (session.name) {
+            localStorage.setItem('syrian_hosp_userName', JSON.stringify(session.name));
           }
         }}
       />
@@ -779,9 +803,11 @@ export function App() {
               userRole: userRole,
               action: 'LOGOUT',
               targetResource: 'AUTH_GATEWAY',
-              details: 'تسجيل خروج يدوي آمن وإغلاق الجلسة',
+              details: 'تسجيل خروج يدوي آمن وإغلاق الجلسة وإبطال التوكن في الخادم',
               status: 'SUCCESS',
             });
+            hospitalApi.logout().catch(() => {});
+            clearAuthToken();
             setIsLoggedIn(false);
           }}
           patientsCount={patients.length}

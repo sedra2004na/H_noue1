@@ -587,38 +587,33 @@ export const DatabaseManagerModal: React.FC<DatabaseManagerModalProps> = ({
                 <button
                   onClick={async () => {
                     try {
-                      const res = await fetch('/api/patients/p-1002', {
-                        headers: {
-                          'x-user-role': 'patient',
-                          'x-patient-id': 'pat-1',
-                        },
-                      });
-                      if (res.status === 403 || !res.ok) {
+                      const res = await fetch('/api/patients/p-1002');
+                      if (res.status === 401 || res.status === 403 || !res.ok) {
                         recordAuditLog({
-                          userId: 'pat-1',
-                          userName: 'مريض تجريبي (اختبار)',
+                          userId: 'unauthenticated-probe',
+                          userName: 'اختبار أمان JWT',
                           userRole: 'patient',
                           action: 'IDOR_BLOCKED',
                           targetResource: 'PATIENT_FILE',
                           patientId: 'p-1002',
                           patientName: 'خالد السعيد',
-                          details: 'تم اختبار نظام الحماية: اعتراض فوري لمحاولة IDOR بالخادم (HTTP 403 IDOR_ACCESS_BLOCKED)',
+                          details: `تم اختبار نظام الحماية: رفض الخادم الطلب غير المصرح به تلقائياً (HTTP ${res.status})`,
                           status: 'BLOCKED_ALERT',
                           ipAddress: '127.0.0.1',
                         });
                         setAuditLogsList(getStoredAuditLogs());
-                        onShowToast('نجح اختبار الأمان! جدار الحماية ضد IDOR اعترض المحاولة بنجاح (HTTP 403 Forbidden)', 'success');
+                        onShowToast(`نجح اختبار الأمان! رفض الخادم الوصول غير المصرح به فوراً (HTTP ${res.status})`, 'success');
                       }
                     } catch {
                       recordAuditLog({
-                        userId: 'pat-1',
-                        userName: 'مريض تجريبي (اختبار)',
+                        userId: 'unauthenticated-probe',
+                        userName: 'اختبار أمان JWT',
                         userRole: 'patient',
                         action: 'IDOR_BLOCKED',
                         targetResource: 'PATIENT_FILE',
                         patientId: 'p-1002',
                         patientName: 'خالد السعيد',
-                        details: 'اعتراض طلب IDOR غير مصرح به عبر حارس الخادم (IDOR Guard)',
+                        details: 'اعتراض طلب وصول غير مصرح به عبر حارس المصادقة بالخادم',
                         status: 'BLOCKED_ALERT',
                       });
                       setAuditLogsList(getStoredAuditLogs());
